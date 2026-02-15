@@ -1,9 +1,10 @@
 [user]
-    name = John Doe
-    email = john.doe@example.com
+    name = Your Name
+    email = user@example.com
 
 [core]
     editor = nvim
+    pager = delta
     autocrlf = input
     excludesfile = ~/.gitignore_global
 
@@ -17,20 +18,33 @@
     default = current
     autoSetupRemote = true
 
+[fetch]
+    prune = true
+
+[rebase]
+    autoStash = true
+
 [alias]
-    st = status
+    st = status -sb
     co = checkout
     br = branch
     ci = commit
     unstage = reset HEAD --
     last = log -1 HEAD
-    visual = log --oneline --graph --all
+    lg = log --oneline --graph --all --decorate
+    aliases = config --get-regexp alias
 
 [color]
     ui = auto
 
 [diff]
-    tool = vimdiff
+    colorMoved = zebra
 
 [merge]
-    conflictstyle = diff3
+    conflictstyle = zdiff3
+
+[delta]
+    navigate = true
+    light = false
+    side-by-side = true
+    line-numbers = true

@@ -1,0 +1,46 @@
+[user]
+    name = {{ name }}
+    email = {{ email }}
+
+[core]
+    editor = {{ editor }}
+    pager = delta
+    autocrlf = input
+    excludesfile = ~/.gitignore_global
+
+[init]
+    defaultBranch = main
+
+[pull]
+    rebase = true
+
+[push]
+    default = current
+    autoSetupRemote = true
+
+[fetch]
+    prune = true
+
+[alias]
+    st = status -sb
+    co = checkout
+    br = branch
+    ci = commit
+    unstage = reset HEAD --
+    last = log -1 HEAD
+    lg = log --oneline --graph --all --decorate
+
+[color]
+    ui = auto
+
+[diff]
+    colorMoved = zebra
+
+[merge]
+    conflictstyle = zdiff3
+
+[url "git@github.com:{{ github_username }}/"]
+    insteadOf = https://github.com/{{ github_username }}/
+
+[github]
+    user = {{ github_username }}
