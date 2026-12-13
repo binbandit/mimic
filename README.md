@@ -25,6 +25,100 @@ cd mimic
 cargo install --path .
 ```
 
+## Daily use
+
+Run these commands from a trusted dotfiles checkout or pass `--config ~/.dots/mimic.toml`.
+
+| Command | What it does |
+| --- | --- |
+| `mimic diff` | Preview links, package installs, generated files and pending hooks. |
+| `mimic apply` | Bring the local checkout into effect. A current machine needs no confirmation. |
+| `mimic apply --only dotfiles` | Repair links and render templates without calling package managers or hooks. |
+| `mimic sync` | Fast-forward a clean Git checkout, then apply that same manifest. |
+| `mimic update` | Run only the maintenance and update hooks you configured. |
+| `mimic run NAME` | Run one named command hook for the selected host. |
+| `mimic adopt ~/.editorconfig` | Copy one file into the checkout, record it in the manifest and link it back. |
+| `mimic doctor` | Check the host, files, packages and toolchains without running setup. |
+
+**Migrating a rebuild script**
+
+Move its Git pull to `mimic sync`. Put upgrades in `[maintenance]` and one-time
+setup in `run = "once"` hooks. Use `run = "manual"` for a reset that you want
+to trigger yourself. Existing command hooks default to `always`, so review
+them before running `apply` or `sync`. Remove the old upgrade commands when
+you enable their maintenance equivalents.
+
+### A smaller manifest
+
+Each mapping pairs the target on your machine with a source relative to the
+manifest. These sections also work under a host, for example
+`[hosts.laptop.links]`. Use `[[dotfiles]]` for per-entry role filters.
+
+```toml
+[links]
+"~/.config/fish/functions" = "dotfiles/fish/functions"
+"~/.config/fish/fish_plugins" = "dotfiles/fish/fish_plugins"
+
+[templates]
+"~/.gitconfig" = "templates/gitconfig.hbs"
+"~/.config/mise/config.toml" = "templates/mise.toml.hbs"
+
+[packages]
+brew = ["fish", "mise", "ripgrep"]
+
+[rust]
+toolchains = ["stable"]
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+default = "stable"
+
+[[hooks]]
+type = "mise"
+
+[[hooks]]
+type = "fisher"
+
+[maintenance]
+brew = true
+mise = true
+fisher = true
+```
+
+The Rust section expands to a `rustup` hook before the other hooks in its
+section. The `mise` hook installs missing tools. Use either a mise dotfile or
+`[mise.tools]` to own the global config. Mimic refuses to overwrite a symlink
+or an unmanaged file with generated mise settings. The `fisher` hook assumes
+Fisher is already available to Fish and compares `fish_plugins` with the
+installed plugin list. The native `uv-python`, `cargo-install` and `pnpm-global`
+hooks also check installed tools before scheduling work.
+
+### Scheduling command hooks
+
+```toml
+[[hooks]]
+type = "command"
+name = "check-fish"
+run = "on-change"
+watch = ["dotfiles/fish/functions/check.fish"]
+command = "fish -n ~/.config/fish/functions/check.fish"
+on_failure = "fail"
+```
+
+| `run` | When Mimic runs the command |
+| --- | --- |
+| `always` | Every apply that includes hooks. This is the default. |
+| `once` | Until the first success for this host and hook name. |
+| `on-change` | First apply, then when the command, watched paths or file contents change. |
+| `update` | Only during explicit maintenance or a named run. |
+| `manual` | Only when invoked by name. |
+
+Give hooks unique names. Watch source files that exist before apply.
+Relative watch paths resolve next to the declaring manifest. Commands run
+through `sh -c` in the directory where you invoked Mimic. Failed commands
+are retried on the next eligible run. `on_failure = "fail"` stops execution
+and returns an error. `on_failure = "continue"` reports a warning and moves on.
+Use `mimic run NAME` to run a command again regardless of its saved completion.
+
 ## Converting Your Existing Dotfiles to mimic
 
 This guide walks you through converting any existing dotfiles setup to work with mimic.
@@ -499,12 +593,9 @@ config = "profiles/work/mimic.toml"
 
 How it works:
 - Extended repos are cloned into `~/.config/mimic/extends/`
-- Repos are pulled at most once per hour (override with `MIMIC_EXTENDS_TTL=<seconds>`;
-  set `0` to pull on every load) — so `diff`, `render`, and `hosts` don't hit
-  the network on every run
-- `--offline` skips fetching entirely and uses the cache as-is (fails only if a
-  repo has never been fetched); if a pull fails (no network, expired
-  credentials), mimic warns and falls back to the cached copy
+- Mimic refreshes the cache at most once per hour. Set `MIMIC_EXTENDS_TTL=0` to refresh on every online load.
+- `diff`, `doctor`, `--dry-run` and `--offline` require cached copies. A first online `mimic hosts list` can populate them without applying anything.
+- If a refresh fails, Mimic warns and uses the cached copy.
 - Extended configs are merged first, then your local config overrides conflicts
 - Cyclic `[[extends]]` chains are detected and reported with the full chain
 
@@ -570,10 +661,13 @@ These options are available on all commands:
 - `--yes, -y` - Skip interactive confirmations
 - `--dry-run, -n` - Preview changes without applying
 - `--verbose, -v` - Show detailed output
-- `--offline` - Never touch the network: use cached `extends` repos as-is
-- `--branch <NAME>` - Use an isolated initialized branch workspace (`~/.config/mimic/repos/<NAME>/`)
+- `--offline` - Skip the sync pull and require cached extended repos. Package managers and configured commands can still use the network.
+- `--branch <NAME>` - Use the checkout and state created for a particular branch.
 
-`--branch` is especially useful with `init`, `apply`, and `diff` when you want to trial branch-specific dotfiles without affecting your default setup.
+`--branch` takes precedence over `--config` and the current directory. Use
+`mimic init <repo> --branch trial` first. A missing checkout is an error.
+Branch state is separate, but targets still live in the same home directory.
+Use `mimic undo --branch trial` to restore the previous links after a trial.
 
 ### `mimic apply`
 
@@ -587,9 +681,10 @@ mimic apply [OPTIONS]
 
 **Options:**
 - `--config <PATH>` - Path to config file (default: `./mimic.toml` or `~/.config/mimic/config.toml`)
-- `--state <PATH>` - Path to state file (default: `~/.config/mimic/state.toml`)
+- `--state <PATH>` - Path to the [state file](#state-file)
 - `--only <SECTIONS>` - Apply only these sections: `dotfiles`, `packages`, `hooks`, `mise` (comma-separated or repeated)
 - `--skip <SECTIONS>` - Apply everything except these sections
+- `--replace` - Back up and replace previously managed links that you replaced locally. Review `diff` first. Even `--yes` leaves these replacements alone without this flag.
 - `--yes, -y` - Skip confirmation prompts, auto-backup conflicts
 - `--dry-run, -n` - Show what would happen without making changes
 - `--verbose, -v` - Show detailed output
@@ -606,7 +701,7 @@ mimic apply --yes --config ~/dotfiles/mimic.toml
 # Re-link dotfiles without touching packages or running hooks
 mimic apply --only dotfiles
 
-# Everything except the (potentially slow) maintenance hooks
+# Skip activation hooks
 mimic apply --skip hooks
 
 # Just run hooks (e.g. after fixing a tool manually)
@@ -614,6 +709,42 @@ mimic apply --only hooks
 
 mimic apply --verbose
 ```
+
+### `mimic sync`
+
+`sync` requires a Git-tracked manifest and a clean checkout. It runs
+`git pull --ff-only` before loading the new config. Git failure stops the
+apply. A successful pull remains in the checkout even if you decline the
+apply prompt. `sync --dry-run` and `sync --offline` skip the pull and use local
+files. All `apply` section filters work with `sync`.
+
+### `mimic update` and `mimic run`
+
+Preview maintenance with `mimic update --dry-run`. Each switch under
+`[maintenance]` defaults to false. `brew` runs update, upgrade and cleanup.
+`mise` updates plugins and upgrades tools. `fisher` runs `fisher update`.
+These commands can affect the whole installation. `update` also runs command
+hooks marked `run = "update"`.
+
+`mimic run NAME` executes exactly one matching command hook. `reset` is an
+alias, so `mimic reset nvim` requires a command hook named `nvim`. Mimic
+provides no built-in deletion or cache reset. Use `--dry-run` to preview
+the selection.
+
+### `mimic adopt`
+
+```bash
+mimic adopt ~/.editorconfig --dry-run
+mimic adopt ~/.editorconfig --source dotfiles/editorconfig
+```
+
+Choose an unmanaged regular file under your home directory outside the
+manifest directory. By default the repository path is `dotfiles/` followed
+by the path relative to home. Mimic refuses existing destinations and
+symlinks. It appends a `[[dotfiles]]` entry, backs up the file and links it.
+Review the copy before committing, especially if the file contains private
+settings. `adopt` leaves other links and hooks alone. `undo` restores managed
+files but leaves your checkout and manifest edits in place.
 
 ### `mimic diff`
 
@@ -681,7 +812,8 @@ mimic doctor [OPTIONS]
 ```
 
 **Checks:**
-- Config parses (including `extends` repos)
+- Config parses (including cached `extends` repos)
+- Toolchain setup and generated mise settings are current
 - The detected hostname matches a `[hosts.*]` entry (or warns loudly)
 - Symlinks are intact: broken links, targets replaced by real files, links
   pointing at the wrong source
@@ -727,10 +859,7 @@ mimic undo --verbose
 
 ### `mimic init`
 
-Bootstrap a new dotfiles setup by cloning a repository to `~/.config/mimic/repo/`.
-
-Use the global `--branch <NAME>` flag to work with an isolated branch clone at
-`~/.config/mimic/repos/<NAME>/`.
+Bootstrap a dotfiles checkout under the [configuration root](#configuration-file-discovery).
 
 ```bash
 mimic init <REPO> [OPTIONS]
@@ -760,7 +889,7 @@ mimic init --apply git@github.com:user/dotfiles.git
 
 **Behavior:**
 - Clones with `--depth 1` for faster downloads
-- Stores repository in `~/.config/mimic/repo/` (or `~/.config/mimic/repos/<branch>/` when `--branch` is set)
+- Stores the repository in `<root>/repo/` or `<root>/repos/<branch>/` when `--branch` is set
 - When using `--apply`, automatically runs `mimic apply --yes` with the cloned config
 - Shows progress with timing information
 
@@ -1067,22 +1196,27 @@ Use `mimic doctor` to verify which host entry your machine resolves to.
 
 ## Configuration File Discovery
 
-mimic searches for configuration files in this order:
+The configuration root below is `~/Library/Application Support/mimic` on
+macOS and `$XDG_CONFIG_HOME/mimic` on Linux (normally `~/.config/mimic`).
 
-1. `--config` flag if provided
-2. `./mimic.toml` in current directory
-3. `~/.config/mimic/config.toml`
+1. A selected branch uses only `<root>/repos/<branch>/mimic.toml`.
+2. Otherwise an explicit `--config` selects the manifest.
+3. Mimic tries `./mimic.toml`, then `~/mimic.toml`.
+4. It checks `mimic.toml`, `config.toml` and `repo/mimic.toml` under the configuration root.
+5. It checks `~/.dots/mimic.toml`, then `~/.dotfiles/mimic.toml`.
 
 ## State File
 
-mimic tracks applied configuration in a state file (default: `~/.config/mimic/state.toml`).
+Mimic stores state in `<root>/state.toml` or
+`<root>/states/<branch>/state.toml`. An explicit `--state` overrides either
+path. Use separate state files for independent manifests that manage
+different sets of targets. Removing an entry from a manifest can cause
+Mimic to remove its tracked link on the next apply.
 
-The state file contains:
-- Symlinks created (source, target, backup path)
-- Packages installed (name, manager)
-- Last apply timestamp
-
-**Important:** Don't edit the state file manually. Use `mimic apply` and `mimic undo`.
+State records the active host, dotfile paths, backups, installed packages
+and successful `once` or `on-change` completions. It stores a fingerprint
+instead of the command or watched file contents. A malformed state file
+stops the operation so the existing undo history survives.
 
 ## Conflict Resolution
 
@@ -1094,8 +1228,8 @@ When applying configuration, mimic may find existing files at target locations.
 - Backup creates `{filename}.backup.{timestamp}`
 
 **Automatic mode** (`--yes` flag):
-- Always creates backups
-- No prompts, safe for scripts
+- Backs up conflicting files on first application
+- Leaves local replacements of tracked links alone unless you pass `--replace`
 
 ## Visual Feedback
 
@@ -1146,7 +1280,11 @@ To fix:
 
 **BrokenPipe handling:** When piping output to commands like `head` or closing a pager, mimic exits cleanly without showing errors.
 
-**Partial failures:** The `apply` command continues processing after individual failures and shows a summary at the end, allowing you to see and fix all issues at once rather than iterating one error at a time.
+**Partial failures**
+
+Apply saves completed work before returning a required failure. A failed
+package batch stops dependent hooks and records packages confirmed installed.
+Missing dotfile sources retain the existing warning behavior.
 
 ## Examples
 

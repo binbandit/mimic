@@ -1,344 +1,244 @@
 use crate::error::InstallError;
 use crate::spinner::Spinner;
-use crate::state::{PackageState, State};
+use crate::state::{State, TrackedPackages};
+use anyhow::{Result, anyhow};
+use std::collections::HashSet;
 use std::process::Command;
 
-pub struct HomebrewManager;
-
-/// Runs `brew list <flag> -1` and returns the installed package names.
-/// Returns `Ok(None)` when the brew executable itself is missing, so callers
-/// can decide whether that is an error (install/uninstall) or simply means
-/// "nothing is installed" (diff/status on a machine without Homebrew).
-fn try_list_brew(flag: &str) -> Result<Option<Vec<String>>, anyhow::Error> {
-    let output = Command::new("brew")
-        .arg("list")
-        .arg(flag)
-        .arg("-1")
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let packages: Vec<String> = stdout
-                .lines()
-                .map(|line| line.trim().to_string())
-                .filter(|line| !line.is_empty())
-                .collect();
-            Ok(Some(packages))
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(anyhow::anyhow!("brew list {} failed: {}", flag, stderr))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow::anyhow!("Failed to execute brew: {}", e)),
-    }
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum PackageKind {
+    Formula,
+    Cask,
+    Zerobrew,
 }
 
-fn brew_not_found() -> anyhow::Error {
-    anyhow::anyhow!("Homebrew not found. Please install Homebrew from https://brew.sh")
-}
-
-impl HomebrewManager {
-    pub fn new() -> Self {
-        Self
+impl PackageKind {
+    pub(crate) fn manager(self) -> &'static str {
+        match self {
+            Self::Formula | Self::Cask => "brew",
+            Self::Zerobrew => "zb",
+        }
     }
 
-    pub fn list_installed(&self) -> Result<Vec<String>, anyhow::Error> {
-        try_list_brew("--formula")?.ok_or_else(brew_not_found)
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Formula => "brew formula",
+            Self::Cask => "brew cask",
+            Self::Zerobrew => "zb",
+        }
     }
 
-    pub fn list_installed_casks(&self) -> Result<Vec<String>, anyhow::Error> {
-        try_list_brew("--cask")?.ok_or_else(brew_not_found)
+    pub(crate) fn unavailable(self) -> anyhow::Error {
+        match self {
+            Self::Formula | Self::Cask => {
+                anyhow!("Homebrew not found. Please install Homebrew from https://brew.sh")
+            }
+            Self::Zerobrew => {
+                anyhow!("zerobrew not found. Please install zerobrew from https://zerobrew.rs")
+            }
+        }
     }
 
-    /// Check if a formula is installed. A missing brew executable means the
-    /// formula is not installed rather than an error.
-    pub fn is_installed(&self, name: &str) -> Result<bool, anyhow::Error> {
-        Ok(try_list_brew("--formula")?
-            .is_some_and(|installed| installed.iter().any(|pkg| pkg == name)))
-    }
-
-    /// Check if a cask is installed. A missing brew executable means the
-    /// cask is not installed rather than an error.
-    pub fn is_installed_cask(&self, name: &str) -> Result<bool, anyhow::Error> {
-        Ok(try_list_brew("--cask")?
-            .is_some_and(|installed| installed.iter().any(|pkg| pkg == name)))
-    }
-
-    /// List installed formulae, or `Ok(None)` when brew is missing.
-    pub fn try_list_installed_formulae(&self) -> Result<Option<Vec<String>>, anyhow::Error> {
-        try_list_brew("--formula")
-    }
-
-    /// List installed casks, or `Ok(None)` when brew is missing.
-    pub fn try_list_installed_casks(&self) -> Result<Option<Vec<String>>, anyhow::Error> {
-        try_list_brew("--cask")
-    }
-
-    /// List installed formulae and casks together with two brew invocations.
-    /// Returns `Ok(None)` when the brew executable is missing.
-    pub fn list_installed_any(&self) -> Result<Option<Vec<String>>, anyhow::Error> {
-        let Some(mut packages) = try_list_brew("--formula")? else {
-            return Ok(None);
-        };
-        packages.extend(try_list_brew("--cask")?.unwrap_or_default());
-        Ok(Some(packages))
-    }
-
-    /// List leaf formulae — packages installed on request rather than as
-    /// dependencies of something else — via `brew leaves`. Comparing configs
-    /// against `brew list` would flag every auto-installed dependency as
-    /// "extra", so clean uses this instead.
-    pub fn list_leaves(&self) -> Result<Vec<String>, anyhow::Error> {
-        let output = Command::new("brew").arg("leaves").output();
-
-        match output {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(stdout
+    fn query(self, args: &[&str]) -> Result<Option<Vec<String>>> {
+        let manager = self.manager();
+        match Command::new(manager).args(args).output() {
+            Ok(output) if output.status.success() => Ok(Some(
+                String::from_utf8_lossy(&output.stdout)
                     .lines()
-                    .map(|line| line.trim().to_string())
+                    .map(str::trim)
                     .filter(|line| !line.is_empty())
-                    .collect())
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                Err(anyhow::anyhow!("brew leaves failed: {}", stderr))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(brew_not_found()),
-            Err(e) => Err(anyhow::anyhow!("Failed to execute brew: {}", e)),
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            Ok(output) => Err(anyhow!(
+                "{manager} {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow!("Failed to execute {manager}: {e}")),
         }
     }
 
-    pub fn uninstall_many(&self, names: &[&str]) -> Result<Vec<String>, anyhow::Error> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub(crate) fn try_list(self) -> Result<Option<Vec<String>>> {
+        self.query(match self {
+            Self::Formula => &["list", "--formula", "-1"],
+            Self::Cask => &["list", "--cask", "-1"],
+            Self::Zerobrew => &["list"],
+        })
+    }
 
-        let spinner = Spinner::new(format!("Uninstalling {} packages...", names.len()));
+    pub(crate) fn list(self) -> Result<Vec<String>> {
+        self.try_list()?.ok_or_else(|| self.unavailable())
+    }
 
-        let output = Command::new("brew").arg("uninstall").args(names).output();
-
+    fn run(self, args: &[&str], names: &[&str]) -> Result<()> {
+        let manager = self.manager();
+        let action = args.join(" ");
+        let spinner = Spinner::new(format!("{manager} {action} ({} packages)...", names.len()));
+        let output = Command::new(manager).args(args).args(names).output();
+        spinner.finish_and_clear();
         match output {
-            Ok(output) if output.status.success() => {
-                spinner.finish_with_message(format!("✓ Uninstalled {} packages", names.len()));
-                Ok(Vec::new())
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(InstallError::CommandFailed {
+                command: format!("{manager} {action} {}", names.join(" ")),
+                exit_code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let exit_code = output.status.code().unwrap_or(-1);
-                spinner.finish_with_error(format!("brew uninstall failed (exit {})", exit_code));
-                Err(InstallError::CommandFailed {
-                    command: format!("brew uninstall {}", names.join(" ")),
-                    exit_code,
-                    stderr: stderr.to_string(),
-                }
-                .into())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                spinner.finish_with_error("Homebrew not found");
-                Err(anyhow::anyhow!(
-                    "Homebrew not found. Please install Homebrew from https://brew.sh"
-                ))
-            }
-            Err(e) => {
-                spinner.finish_with_error(format!("Failed to execute brew: {}", e));
-                Err(anyhow::anyhow!("Failed to execute brew: {}", e))
-            }
+            .into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(self.unavailable()),
+            Err(e) => Err(anyhow!("Failed to execute {manager}: {e}")),
         }
     }
 
-    /// Install a single cask package. Casks must be installed one at a time
-    /// because they may require interactive prompts (e.g. password for system extensions).
-    pub fn install_cask(&self, name: &str, state: &mut State) -> Result<(), anyhow::Error> {
-        let already_installed = self.is_installed_cask(name)?;
+    pub(crate) fn uninstall(self, names: &[&str]) -> Result<Vec<String>> {
+        if !names.is_empty() {
+            self.run(&["uninstall"], names)?;
+        }
+        Ok(Vec::new())
+    }
 
-        if already_installed {
-            if !state.packages.iter().any(|p| p.name == name) {
-                state.add_package(PackageState {
-                    name: name.to_string(),
-                    manager: "brew".to_string(),
-                });
-            }
+    /// Execute just the missing part of a plan. Failed batches may have
+    /// installed a subset. Only in that case do we need a second inventory.
+    pub(crate) fn install_missing(
+        self,
+        names: &[&str],
+        tracked: &mut TrackedPackages,
+    ) -> Result<()> {
+        if names.is_empty() {
             return Ok(());
         }
-
-        let spinner = Spinner::new(format!("Installing {} (cask)...", name));
-
-        let output = Command::new("brew")
-            .arg("install")
-            .arg("--cask")
-            .arg(name)
-            .output();
-
-        match output {
-            Ok(output) if output.status.success() => {
-                spinner.finish_with_message(format!("✓ Installed {} (cask)", name));
-                state.add_package(PackageState {
-                    name: name.to_string(),
-                    manager: "brew".to_string(),
-                });
+        let args: &[&str] = match self {
+            Self::Cask => &["install", "--cask"],
+            _ => &["install"],
+        };
+        match self.run(args, names) {
+            Ok(()) => {
+                for name in names {
+                    tracked.record(self.manager(), name);
+                }
                 Ok(())
             }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let exit_code = output.status.code().unwrap_or(-1);
-                spinner.finish_with_error(format!("Failed to install {}", name));
-                Err(InstallError::CommandFailed {
-                    command: format!("brew install --cask {}", name),
-                    exit_code,
-                    stderr: stderr.to_string(),
+            Err(error) => {
+                if self != Self::Cask
+                    && error.is::<InstallError>()
+                    && let Ok(installed) = self.list()
+                {
+                    let installed: HashSet<_> = installed.into_iter().collect();
+                    for name in names {
+                        if installed.contains(*name) {
+                            tracked.record(self.manager(), name);
+                        }
+                    }
                 }
-                .into())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                spinner.finish_with_error("Homebrew not found");
-                Err(anyhow::anyhow!(
-                    "Homebrew not found. Please install Homebrew from https://brew.sh"
-                ))
-            }
-            Err(e) => {
-                spinner.finish_with_error(format!("Failed to execute brew: {}", e));
-                Err(anyhow::anyhow!("Failed to execute brew: {}", e))
+                Err(error)
             }
         }
     }
 
-    /// Batch-install formula packages. Filters out already-installed formulae with a single
-    /// `brew list --formula` call, then installs all remaining with one `brew install a b c` command.
-    /// Returns the list of package names that were newly installed.
-    pub fn install_many_formulae(
-        &self,
+    // Standalone callers have no preview. Take one snapshot before installing.
+    pub(crate) fn install(
+        self,
         names: &[&str],
         state: &mut State,
     ) -> Result<Vec<String>, Vec<(String, anyhow::Error)>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-
-        // Single call to get all installed formulae
-        let installed = self
-            .list_installed()
-            .map_err(|e| vec![("brew list --formula".to_string(), e)])?;
-
-        let mut already_installed = Vec::new();
-        let mut to_install = Vec::new();
-
+        let installed: HashSet<_> = self
+            .list()
+            .map_err(|error| vec![(format!("{} list", self.manager()), error)])?
+            .into_iter()
+            .collect();
+        let mut tracked = TrackedPackages::new(state);
+        let mut missing = Vec::new();
         for &name in names {
-            if installed.iter().any(|pkg| pkg == name) {
-                already_installed.push(name);
+            if installed.contains(name) {
+                tracked.record(self.manager(), name);
             } else {
-                to_install.push(name);
+                missing.push(name);
             }
         }
-
-        // Track already-installed packages in state
-        for name in &already_installed {
-            if !state.packages.iter().any(|p| p.name == *name) {
-                state.add_package(PackageState {
-                    name: name.to_string(),
-                    manager: "brew".to_string(),
-                });
-            }
-        }
-
-        if to_install.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let spinner = Spinner::new(format!(
-            "Installing {} formula{}...",
-            to_install.len(),
-            if to_install.len() == 1 { "" } else { "e" }
-        ));
-
-        let output = Command::new("brew")
-            .arg("install")
-            .args(&to_install)
-            .output();
-
-        match output {
-            Ok(output) if output.status.success() => {
-                let installed_names: Vec<String> =
-                    to_install.iter().map(|s| s.to_string()).collect();
-                spinner
-                    .finish_with_message(format!("✓ Installed {} formulae", installed_names.len()));
-                for name in &installed_names {
-                    state.add_package(PackageState {
-                        name: name.clone(),
-                        manager: "brew".to_string(),
-                    });
-                }
-                Ok(installed_names)
-            }
-            Ok(output) => {
-                // A batch install can partially succeed (brew exits non-zero if
-                // any formula fails). Record what actually made it onto disk so
-                // state stays accurate for undo/clean.
-                if let Ok(Some(now_installed)) = try_list_brew("--formula") {
-                    for name in &to_install {
-                        if now_installed.iter().any(|pkg| pkg == name)
-                            && !state.packages.iter().any(|p| p.name == *name)
-                        {
-                            state.add_package(PackageState {
-                                name: name.to_string(),
-                                manager: "brew".to_string(),
-                            });
-                        }
-                    }
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let exit_code = output.status.code().unwrap_or(-1);
-                spinner.finish_with_error(format!("brew install failed (exit {})", exit_code));
-                Err(vec![(
-                    format!("brew install {}", to_install.join(" ")),
-                    InstallError::CommandFailed {
-                        command: format!("brew install {}", to_install.join(" ")),
-                        exit_code,
-                        stderr: stderr.to_string(),
-                    }
-                    .into(),
-                )])
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                spinner.finish_with_error("Homebrew not found");
-                Err(vec![(
-                    "brew".to_string(),
-                    anyhow::anyhow!(
-                        "Homebrew not found. Please install Homebrew from https://brew.sh"
-                    ),
-                )])
-            }
-            Err(e) => {
-                spinner.finish_with_error(format!("Failed to execute brew: {}", e));
-                Err(vec![(
-                    "brew".to_string(),
-                    anyhow::anyhow!("Failed to execute brew: {}", e),
-                )])
-            }
-        }
+        self.install_missing(&missing, &mut tracked)
+            .map_err(|error| {
+                vec![(
+                    format!("{} install {}", self.manager(), missing.join(" ")),
+                    error,
+                )]
+            })?;
+        Ok(missing.into_iter().map(str::to_owned).collect())
     }
 }
 
-impl Default for HomebrewManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Default)]
+pub struct HomebrewManager;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_homebrew_manager_new() {
-        let manager = HomebrewManager::new();
-        assert!(std::mem::size_of_val(&manager) == 0);
+impl HomebrewManager {
+    pub fn new() -> Self {
+        Self
     }
 
-    #[test]
-    fn test_homebrew_manager_default() {
-        let _manager = HomebrewManager;
+    pub fn list_installed(&self) -> Result<Vec<String>> {
+        PackageKind::Formula.list()
+    }
+
+    pub fn list_installed_casks(&self) -> Result<Vec<String>> {
+        PackageKind::Cask.list()
+    }
+
+    pub fn is_installed(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .try_list_installed_formulae()?
+            .is_some_and(|packages| packages.iter().any(|p| p == name)))
+    }
+
+    pub fn is_installed_cask(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .try_list_installed_casks()?
+            .is_some_and(|packages| packages.iter().any(|p| p == name)))
+    }
+
+    pub fn try_list_installed_formulae(&self) -> Result<Option<Vec<String>>> {
+        PackageKind::Formula.try_list()
+    }
+
+    pub fn try_list_installed_casks(&self) -> Result<Option<Vec<String>>> {
+        PackageKind::Cask.try_list()
+    }
+
+    pub fn list_installed_any(&self) -> Result<Option<Vec<String>>> {
+        let Some(mut packages) = self.try_list_installed_formulae()? else {
+            return Ok(None);
+        };
+        packages.extend(self.try_list_installed_casks()?.unwrap_or_default());
+        Ok(Some(packages))
+    }
+
+    /// Clean must exclude formulae installed only as dependencies.
+    pub fn list_leaves(&self) -> Result<Vec<String>> {
+        PackageKind::Formula
+            .query(&["leaves"])?
+            .ok_or_else(|| PackageKind::Formula.unavailable())
+    }
+
+    pub fn uninstall_many(&self, names: &[&str]) -> Result<Vec<String>> {
+        PackageKind::Formula.uninstall(names)
+    }
+
+    pub fn install_cask(&self, name: &str, state: &mut State) -> Result<()> {
+        let mut tracked = TrackedPackages::new(state);
+        if self.is_installed_cask(name)? {
+            tracked.record("brew", name);
+            return Ok(());
+        }
+        PackageKind::Cask.install_missing(&[name], &mut tracked)
+    }
+
+    pub fn install_many_formulae(
+        &self,
+        names: &[&str],
+        state: &mut State,
+    ) -> Result<Vec<String>, Vec<(String, anyhow::Error)>> {
+        PackageKind::Formula.install(names, state)
     }
 }

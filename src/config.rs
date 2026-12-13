@@ -1,7 +1,9 @@
+mod manifest;
+
 use crate::hooks::Hook;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -16,30 +18,15 @@ pub struct LoadOptions {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "manifest::Manifest")]
 pub struct Config {
-    #[serde(default)]
     pub extends: Vec<ExtendsRepo>,
-
-    #[serde(default)]
     pub variables: HashMap<String, String>,
-
-    #[serde(default)]
     pub dotfiles: Vec<Dotfile>,
-
-    #[serde(default)]
     pub packages: Packages,
-
-    #[serde(default)]
     pub hosts: HashMap<String, HostConfig>,
-
-    #[serde(default)]
     pub hooks: Vec<Hook>,
-
-    #[serde(default)]
     pub secrets: HashMap<String, SecretMetadata>,
-
-    #[serde(default)]
     pub mise: MiseSection,
 }
 
@@ -60,35 +47,19 @@ fn default_extends_config() -> String {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "manifest::Host")]
 pub struct HostConfig {
-    #[serde(default)]
     pub inherits: Option<String>,
 
     /// Alternate hostnames that resolve to this host entry
     /// (e.g. `aliases = ["elara", "elara.local"]`).
-    #[serde(default)]
     pub aliases: Vec<String>,
-
-    #[serde(default)]
     pub roles: Vec<String>,
-
-    #[serde(default)]
     pub variables: HashMap<String, String>,
-
-    #[serde(default)]
     pub dotfiles: Vec<Dotfile>,
-
-    #[serde(default)]
     pub packages: Packages,
-
-    #[serde(default)]
     pub hooks: Vec<Hook>,
-
-    #[serde(default)]
     pub secrets: HashMap<String, SecretMetadata>,
-
-    #[serde(default)]
     pub mise: MiseSection,
 }
 
@@ -150,56 +121,63 @@ pub struct Packages {
 }
 
 impl Packages {
-    /// Merge simple format (brew/cask/zb) into homebrew/zerobrew Vec<Package>.
-    /// This allows both formats to coexist, deduplicating by name.
     pub fn normalized(&self) -> Self {
-        let mut homebrew = self.homebrew.clone();
+        let mut packages = self.clone();
+        packages.normalize();
+        packages
+    }
 
-        // Add brew formulas (skip if already present in homebrew)
-        for name in &self.brew {
-            if !homebrew.iter().any(|p| p.name == *name) {
-                homebrew.push(Package {
-                    name: name.clone(),
-                    pkg_type: "formula".to_string(),
-                    only_roles: None,
-                    skip_roles: None,
-                });
+    /// Explicit entries take precedence over shorthand, including their role
+    /// restrictions. Keep the declaration order within each group.
+    pub(crate) fn normalize(&mut self) {
+        fn append(packages: &mut Vec<Package>, names: &mut Vec<String>, kind: &str) {
+            if names.is_empty() {
+                return;
+            }
+            let mut seen: HashSet<_> = packages.iter().map(|p| p.name.clone()).collect();
+            for name in names.drain(..) {
+                if seen.insert(name.clone()) {
+                    packages.push(Package {
+                        name,
+                        pkg_type: kind.into(),
+                        only_roles: None,
+                        skip_roles: None,
+                    });
+                }
             }
         }
 
-        // Add casks (skip if already present in homebrew)
-        for name in &self.cask {
-            if !homebrew.iter().any(|p| p.name == *name) {
-                homebrew.push(Package {
-                    name: name.clone(),
-                    pkg_type: "cask".to_string(),
-                    only_roles: None,
-                    skip_roles: None,
-                });
+        append(&mut self.homebrew, &mut self.brew, "formula");
+        append(&mut self.homebrew, &mut self.cask, "cask");
+        append(&mut self.zerobrew, &mut self.zb, "formula");
+    }
+
+    /// A later layer replaces the earlier entry in place, including its roles.
+    fn merge(&mut self, mut overlay: Packages) {
+        fn merge_into(base: &mut Vec<Package>, overlay: Vec<Package>) {
+            if overlay.is_empty() {
+                return;
+            }
+            let key = |p: &Package| (p.name.clone(), p.pkg_type.clone());
+            let mut positions: HashMap<_, _> = base
+                .iter()
+                .enumerate()
+                .map(|(i, pkg)| (key(pkg), i))
+                .collect();
+            for package in overlay {
+                let index = *positions.entry(key(&package)).or_insert(base.len());
+                if index == base.len() {
+                    base.push(package);
+                } else {
+                    base[index] = package;
+                }
             }
         }
 
-        let mut zerobrew = self.zerobrew.clone();
-
-        // Add simple zb entries (skip if already present in zerobrew)
-        for name in &self.zb {
-            if !zerobrew.iter().any(|p| p.name == *name) {
-                zerobrew.push(Package {
-                    name: name.clone(),
-                    pkg_type: "formula".to_string(),
-                    only_roles: None,
-                    skip_roles: None,
-                });
-            }
-        }
-
-        Packages {
-            homebrew,
-            brew: Vec::new(),
-            cask: Vec::new(),
-            zerobrew,
-            zb: Vec::new(),
-        }
+        self.normalize();
+        overlay.normalize();
+        merge_into(&mut self.homebrew, overlay.homebrew);
+        merge_into(&mut self.zerobrew, overlay.zerobrew);
     }
 }
 
@@ -339,8 +317,7 @@ impl Config {
             return Ok(self);
         }
 
-        let extends = self.extends.clone();
-        self.extends.clear();
+        let extends = std::mem::take(&mut self.extends);
 
         let mut merged = Config::default();
 
@@ -367,30 +344,8 @@ impl Config {
         let mut dotfiles = base.dotfiles;
         dotfiles.extend(overlay.dotfiles);
 
-        let mut merged_packages = base.packages.normalized();
-        let overlay_packages = overlay.packages.normalized();
-        for pkg in overlay_packages.homebrew {
-            if let Some(existing) = merged_packages
-                .homebrew
-                .iter_mut()
-                .find(|existing| existing.name == pkg.name && existing.pkg_type == pkg.pkg_type)
-            {
-                *existing = pkg;
-            } else {
-                merged_packages.homebrew.push(pkg);
-            }
-        }
-        for pkg in overlay_packages.zerobrew {
-            if let Some(existing) = merged_packages
-                .zerobrew
-                .iter_mut()
-                .find(|existing| existing.name == pkg.name && existing.pkg_type == pkg.pkg_type)
-            {
-                *existing = pkg;
-            } else {
-                merged_packages.zerobrew.push(pkg);
-            }
-        }
+        let mut merged_packages = base.packages;
+        merged_packages.merge(overlay.packages);
 
         let mut hosts = base.hosts;
         hosts.extend(overlay.hosts);
@@ -432,6 +387,11 @@ impl Config {
         // A leftover directory from an interrupted clone isn't a usable repo;
         // remove it and re-clone instead of failing `git pull` forever.
         if repo_dir.exists() && !repo_dir.join(".git").exists() {
+            anyhow::ensure!(
+                !options.offline,
+                "Invalid offline cache for extends repo '{}'",
+                extend.repo
+            );
             fs::remove_dir_all(&repo_dir).with_context(|| {
                 format!(
                     "Failed to remove invalid extends cache: {}\n\nTo fix:\n  - Remove it manually and re-run",
@@ -703,6 +663,17 @@ impl Config {
         for dotfile in &mut self.dotfiles {
             dotfile.source = Self::resolve_relative_path(&dotfile.source, base_dir);
         }
+        for hook in self
+            .hooks
+            .iter_mut()
+            .chain(self.hosts.values_mut().flat_map(|h| &mut h.hooks))
+        {
+            if let Hook::Command { watch, .. } = hook {
+                for input in watch {
+                    *input = Self::resolve_relative_path(input, base_dir);
+                }
+            }
+        }
         for host_config in self.hosts.values_mut() {
             for dotfile in &mut host_config.dotfiles {
                 dotfile.source = Self::resolve_relative_path(&dotfile.source, base_dir);
@@ -822,22 +793,6 @@ impl Config {
         Ok(roles)
     }
 
-    /// Add packages to `merged`, deduplicating on name + type. Later layers
-    /// (host over base, child host over parent) replace earlier entries so
-    /// their role restrictions win — matching variable precedence.
-    fn merge_packages_into(merged: &mut Vec<Package>, overlay: Vec<Package>) {
-        for pkg in overlay {
-            if let Some(existing) = merged
-                .iter_mut()
-                .find(|p| p.name == pkg.name && p.pkg_type == pkg.pkg_type)
-            {
-                *existing = pkg;
-            } else {
-                merged.push(pkg);
-            }
-        }
-    }
-
     /// Merge the base config with a specific host configuration, applying the
     /// host's `inherits` chain (ancestors first, so children override).
     pub fn with_host(&self, host_name: &str) -> anyhow::Result<Config> {
@@ -857,9 +812,7 @@ impl Config {
 
             merged_dotfiles.extend(host.dotfiles.clone());
 
-            let host_packages = host.packages.normalized();
-            Self::merge_packages_into(&mut merged_packages.homebrew, host_packages.homebrew);
-            Self::merge_packages_into(&mut merged_packages.zerobrew, host_packages.zerobrew);
+            merged_packages.merge(host.packages.clone());
 
             merged_hooks.extend(host.hooks.clone());
 

@@ -169,6 +169,11 @@ pub struct Packages {
 }
 ```
 
+The deserializer in `src/config/manifest.rs` expands the compact link,
+template, Rust and maintenance tables into ordinary declarations for both
+top-level and host configs. Source paths and watched files resolve relative
+to the manifest that supplied them, including extended repositories.
+
 ### State (`src/state.rs`)
 
 **Purpose:** Track what mimic has applied to the system.
@@ -186,6 +191,7 @@ pub struct State {
     pub dotfiles: Vec<DotfileState>,
     pub packages: Vec<PackageState>,
     pub applied_at: DateTime<Utc>,
+    pub hook_runs: BTreeMap<String, String>,
 }
 
 pub struct DotfileState {
@@ -196,7 +202,7 @@ pub struct DotfileState {
 ```
 
 **Design decisions:**
-- Uses atomic writes (write to `.tmp`, then rename) to prevent corruption
+- Uses a unique temporary file in the destination directory and an atomic rename
 - Stores absolute paths after expansion (not raw `~` paths)
 - `backup_path` enables undo to restore original files
 
@@ -262,69 +268,28 @@ pub fn create_symlink_with_resolution(
 5. Create symlink
 6. Update state
 
-**Backup naming:** `{filename}.backup.{YYYYMMDD_HHMMSS}`
+Backups use `{filename}.backup.{YYYYMMDD_HHMMSS}` with a numeric suffix on
+collision. Renaming the entry preserves files, directories and symlinks,
+including dangling links. Swapping a managed link retains the original
+backup. A local replacement requires explicit `--replace` before mutation.
 
-### Installer Engine (`src/installer.rs`)
+### Package installation (`src/installer.rs`, `src/zerobrew.rs`)
 
-**Purpose:** Manage package installation via Homebrew.
+`PackageKind` owns the command arguments for Homebrew formulae, Homebrew
+casks and Zerobrew. The public manager methods also support standalone
+installations without a CLI preview.
 
-**Responsibilities:**
-- Detect if Homebrew is installed
-- List installed packages
-- Install packages idempotently
-- Update state with installed packages
+Each command builds its own `PackageInventory`. It lists each requested kind
+once and indexes names in a hash set. The plan keeps declarations in config
+order and records whether each package was present. The installer records
+existing packages in state and sends only missing names to the manager.
+Formulae and Zerobrew packages install in separate batches. Casks install
+individually because they may prompt. If a batch exits unsuccessfully, mimic
+lists that kind again to record the subset that actually installed.
 
-**Key functions:**
-```rust
-impl HomebrewManager {
-    pub fn new() -> Self
-    pub fn list_installed() -> Result<Vec<String>>
-    pub fn is_installed(name: &str) -> Result<bool>
-    pub fn install(
-        name: &str,
-        package_type: &str,
-        state: &mut State,
-    ) -> Result<()>
-}
-```
-
-**Design decisions:**
-- Install-only, never uninstall (safe by design)
-- Idempotent: checks if already installed before running `brew install`
-- If package already installed but not in state, adds to state without reinstalling
-- Uses `std::process::Command` to shell out to `brew`
-
-### zerobrew Engine (`src/zerobrew.rs`)
-
-**Purpose:** Manage package installation via zerobrew (`zb`), a 5–20× faster experimental Homebrew alternative.
-
-**Responsibilities:**
-- Detect if zerobrew is installed
-- List installed packages via `zb list`
-- Batch-install packages via a single `zb install a b c` call
-- Uninstall packages via `zb uninstall`
-- Update state with installed packages (tagged `manager = "zb"`)
-
-**Key functions:**
-```rust
-impl ZerobrewManager {
-    pub fn new() -> Self
-    pub fn list_installed() -> Result<Vec<String>>
-    pub fn is_installed(name: &str) -> Result<bool>
-    pub fn install_many(
-        names: &[&str],
-        state: &mut State,
-    ) -> Result<Vec<String>, Vec<(String, anyhow::Error)>>
-    pub fn uninstall_many(names: &[&str]) -> Result<Vec<String>>
-}
-```
-
-**Design decisions:**
-- Mirrors `HomebrewManager` API exactly for consistency
-- Batch install with a single `zb install` call (zerobrew is already fast, but batching reduces process overhead)
-- State entries tagged `manager = "zb"` to distinguish from `"brew"` entries
-- Errors point users to `https://zerobrew.rs` when `zb` binary is not found
-- zerobrew only supports formulae (no cask equivalent); `pkg_type` is always `"formula"` in `[packages.zerobrew]`
+`doctor` reuses the cask and Zerobrew lists when looking for unmanaged
+packages. Like `clean`, it uses `brew leaves` for this check so dependencies
+stay out of the removal list.
 
 ### Diff Engine (`src/diff.rs`)
 
@@ -350,21 +315,19 @@ pub enum Change {
 }
 ```
 
-**Algorithm:**
-- For dotfiles: check symlink existence, read target, canonicalize paths, compare
-- For template dotfiles whose symlink is correct (and a `HostContext` is given):
-  re-render the template and compare against the live rendered file to detect
-  content drift (hand-edited live files, changed templates/variables)
-- For packages: call `HomebrewManager::is_installed()` for `[packages.homebrew]` entries, `ZerobrewManager::is_installed()` for `[packages.zerobrew]` entries
-- Returns all changes (including AlreadyCorrect for comprehensive view)
-- `Remove` entries are produced by the CLI layer for state entries whose
-  target left the config (orphans), since only the CLI has the state file
+The CLI uses the same `DotfileCheck` and `PackageCheck` types as the public
+diff methods. These keep the paths, package names and observed status needed
+to execute the plan. Formatting a `Change` is a separate step.
 
-**Design decisions:**
-- Canonical path comparison handles relative symlinks correctly
-- Pretty formatting with `colored` crate for terminal output
-- Split into `diff_dotfiles`/`diff_packages` so `apply --only <section>` can
-  diff exactly what it will touch
+`LinkStatus` checks the destination recorded in a symlink. An exact absolute
+match on a live link needs no canonicalization. Other links are resolved
+through the link itself, so relative paths use the link's parent directory.
+
+When a host is supplied, a correct template link also gets a content check.
+One lazy `TemplateRenderer` per command shares the Handlebars registry, host,
+system information and Keychain snapshot. An unchanged render needs no
+rewrite. A drifted render keeps the replacement text until apply or until
+the preview is dropped.
 
 ### CLI (`src/cli.rs`)
 
@@ -378,27 +341,36 @@ pub enum Change {
 
 **Commands:**
 
-#### `apply`
-1. Load config (resolve host by exact/alias/first-label match)
-2. Compute orphans: state entries whose target left the config
-3. Run diff engine for the enabled sections (`--only`/`--skip`)
-4. Show preview (including `- dotfile` removals)
-5. Prompt for confirmation (unless `--yes` or `--dry-run`)
-6. Clean up orphans (remove mimic-owned symlinks, restore backups, delete rendered files, untrack)
-7. Apply dotfiles with conflict resolution
-8. Install packages
-9. Write mise config, run hooks
-10. Save state
+#### `apply` and `diff` (`src/cli/apply.rs`)
 
-Sections can be scoped with `--only dotfiles,packages,hooks,mise` or
-`--skip <sections>`; disabled sections are neither diffed nor executed.
+Both commands build a `Plan` from the resolved host, config and saved state.
+`--only` restricts the sections in scope and `--skip` excludes sections even
+when explicitly selected. Role filtering happens before filesystem checks
+and package queries. Only the dotfiles section computes orphan removals.
 
-#### `diff`
-1. Load config
-2. Run diff engine (with host context, so template content drift is detected)
-3. Add `Remove` entries for orphaned state targets
-4. Print changes with colored output
-5. Show summary (X to add, Y to modify, Z to remove)
+`diff` prints the plan with a summary. `apply --dry-run` stops after preview.
+During execution mimic cleans up orphaned links, applies dotfiles, installs
+packages, writes the mise config and runs hooks, in that order. Hooks and
+mise can run on their own. State updates use temporary indexes by target
+and package name, preserving the order of the saved arrays. Unchanged state
+needs no write. Early failures still save completed work for undo.
+
+#### Hook planning (`src/hooks/plan.rs` and `src/hooks/tools.rs`)
+
+Native hooks inspect installed tools before creating ordered actions.
+The plan also accounts for changes to the mise and Fisher inputs that
+will be linked before hooks run. Package inspection can overlap these
+queries. Execution remains serial so installers and dependent hooks see
+the results of earlier steps. Only successful commands update the host
+and hook name entry in `hook_runs`. A change fingerprint includes the
+command and the paths and bytes of watched files.
+
+#### Other workflows (`src/cli/workflow.rs`)
+
+`sync` checks Git ownership and cleanliness, fast-forwards, then applies
+the same manifest path. `update` and `run` select command hooks directly.
+`adopt` validates one target, stages a copy and an amended manifest, then
+uses the linker and state writer without applying unrelated resources.
 
 #### `status`
 1. Load state file
@@ -408,17 +380,17 @@ Sections can be scoped with `--only dotfiles,packages,hooks,mise` or
 5. Exit with code 1 if drift detected
 
 #### `doctor`
-Read-only health check; never mutates. Verifies config parse, hostname→host
-resolution, symlink health, rendered-template drift, orphaned state entries
-and rendered files, and declared-vs-installed packages. Exits 1 when problems
-are found.
+
+Check config and host resolution, links, rendered content, packages,
+generated mise settings and pending native tool actions. Report problems
+with a nonzero exit status. Preview commands use cached extended configs.
 
 #### `undo`
-1. Load state file
-2. Remove all symlinks
-3. Restore backups if they exist
-4. Clear state file
-5. Report summary
+
+Remove links that still match their recorded destinations, restore
+backups into available target paths and clear state on success.
+Local replacements and installed packages stay in place. On failure,
+retain state so the operation can be retried.
 
 **Global flags:**
 - `--config <PATH>` - Config file location
@@ -461,60 +433,6 @@ pub fn display_error(error: &anyhow::Error) {
 - "To fix:" sections: Actionable steps for common issues
 - BrokenPipe handling: Silent exit(0) when piping to `head` or closed pager
 
-## Data Flow: Apply Command
-
-This shows how data flows through the system during `mimic apply`:
-
-```
-1. User runs: mimic apply
-
-2. CLI parses args, finds config file
-   └─> Config::from_file("mimic.toml")
-       └─> Parse TOML, validate structure
-
-3. DiffEngine::diff(&config)
-   ├─> For each dotfile:
-   │   └─> Check symlink state
-   ├─> For each homebrew package:
-   │   └─> Call HomebrewManager::is_installed()
-   ├─> For each zerobrew package:
-   │   └─> Call ZerobrewManager::is_installed()
-   └─> Return Vec<Change>
-
-4. CLI displays changes, prompts user
-
-5. For each dotfile:
-   └─> create_symlink_with_resolution()
-       ├─> shellexpand::full() on paths
-       ├─> Check target exists?
-       ├─> If conflict:
-       │   └─> resolve_conflict() (interactive prompt)
-       ├─> Create symlink
-       └─> state.add_dotfile()
-
-6a. For each homebrew package:
-    └─> HomebrewManager::install()
-        ├─> is_installed() check
-        ├─> If not installed:
-        │   └─> Command::new("brew").arg("install")...
-        └─> state.add_package() [manager = "brew"]
-
-6b. For each zerobrew package:
-    └─> ZerobrewManager::install_many()
-        ├─> list_installed() to batch-check
-        ├─> If any not installed:
-        │   └─> Command::new("zb").arg("install")... (single batched call)
-        └─> state.add_package() [manager = "zb"]
-
-7. State::save(&state_path)
-   ├─> Serialize to TOML
-   ├─> Write to state.toml.tmp
-   ├─> sync_all()
-   └─> rename to state.toml (atomic)
-
-8. CLI prints success message
-```
-
 ## Key Design Decisions
 
 ### 1. Declarative Model
@@ -537,7 +455,7 @@ This shows how data flows through the system during `mimic apply`:
 
 ### 3. Atomic State Writes
 
-**Decision:** Write state to `.tmp` file, then rename.
+**Decision:** Write state to a temporary file next to its destination, then rename.
 
 **Rationale:**
 - Prevents corruption if process crashes during write
@@ -607,14 +525,13 @@ This shows how data flows through the system during `mimic apply`:
 - `clap` - CLI argument parsing
 - `handlebars` - Template engine
 - `chrono` - Timestamps
-- `shellexpand` - Path expansion
+- `tempfile` - Staged writes and isolated directories
 - `dialoguer` - Interactive prompts
 - `colored` - Terminal colors
 - `directories` - XDG base directory
 - `whoami` - System information
 
 ### Dev Dependencies
-- `tempfile` - Temporary directories for tests
 - `assert_cmd` - CLI integration tests
 - `predicates` - Assertion helpers
 - `regex` - Pattern matching in tests
@@ -622,12 +539,11 @@ This shows how data flows through the system during `mimic apply`:
 
 ## Performance Characteristics
 
-- **Config parsing:** O(n) where n = lines in config file
-- **Diff computation:** O(d + p) where d = dotfiles, p = packages
-- **Apply operation:** O(d + p), sequential (safe operations)
-- **State I/O:** Small files, typically < 10KB
-
-Bottleneck: Homebrew package checks (external command execution).
+For a resolved config with fixed roles, the expected cost of matching
+packages and tracked links is linear in the number of declarations, installed
+packages and saved entries. Filesystem access, rendering and external commands
+add their own costs. The number of package list calls depends on the kinds
+requested, independent of the number of configured casks.
 
 ## Security Considerations
 

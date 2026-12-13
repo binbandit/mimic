@@ -1,18 +1,19 @@
-use clap::{Parser, Subcommand};
-use colored::Colorize;
-use std::path::{Path, PathBuf};
-
-use crate::config;
-use crate::config::{Config, should_apply_for_roles};
-use crate::diff::{Change, DiffEngine};
+use crate::config::{self, Config};
+use crate::diff::{Change, PackageInventory};
 use crate::git_auth;
-use crate::hooks;
-use crate::installer::HomebrewManager;
-use crate::linker::{ApplyToAllChoice, apply_dotfile};
+use crate::installer::{HomebrewManager, PackageKind};
+use crate::linker::LinkStatus;
 use crate::state::State;
 use crate::template::HostContext;
 use crate::zerobrew::ZerobrewManager;
 use anyhow::Context;
+use clap::{Parser, Subcommand};
+use colored::Colorize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+mod apply;
+mod workflow;
 
 #[derive(Parser)]
 #[command(name = "mimic")]
@@ -45,7 +46,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Never touch the network: use cached extends repos as-is"
+        help = "Skip Git pulls and require cached extends repositories"
     )]
     pub offline: bool,
 
@@ -55,7 +56,8 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Use a specific initialized dotfiles branch"
+        value_parser = parse_branch,
+        help = "Select an initialized branch workspace and its own state"
     )]
     pub branch: Option<String>,
 }
@@ -78,25 +80,56 @@ pub enum ApplySection {
     Mise,
 }
 
+fn parse_branch(name: &str) -> Result<String, String> {
+    if name.starts_with('-')
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.contains(".."))
+    {
+        return Err("Expected a branch name such as trial or feature/editor".into());
+    }
+    Ok(name.to_owned())
+}
+
+#[derive(clap::Args, Default)]
+pub struct ApplyOptions {
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        help = "Apply only these sections"
+    )]
+    only: Vec<ApplySection>,
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        help = "Exclude these sections"
+    )]
+    skip: Vec<ApplySection>,
+    #[arg(long, help = "Back up and replace locally substituted targets")]
+    replace: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     #[command(about = "Apply configuration changes")]
-    Apply {
-        #[arg(
-            long,
-            value_enum,
-            value_delimiter = ',',
-            help = "Apply only these sections (dotfiles, packages, hooks, mise)"
-        )]
-        only: Vec<ApplySection>,
+    Apply(ApplyOptions),
 
-        #[arg(
-            long,
-            value_enum,
-            value_delimiter = ',',
-            help = "Skip these sections (dotfiles, packages, hooks, mise)"
-        )]
-        skip: Vec<ApplySection>,
+    #[command(about = "Fast-forward the config repository, then apply")]
+    Sync(ApplyOptions),
+
+    #[command(about = "Run configured maintenance and update hooks")]
+    Update,
+
+    #[command(about = "Run an explicitly named hook", visible_alias = "reset")]
+    Run { name: String },
+
+    #[command(about = "Bring a local file into the config repository")]
+    Adopt {
+        target: PathBuf,
+        #[arg(long, help = "Repository-relative destination for the source file")]
+        source: Option<PathBuf>,
     },
 
     #[command(about = "Show preview of changes without applying")]
@@ -105,7 +138,7 @@ pub enum Commands {
     #[command(about = "Check for drift from last applied configuration")]
     Status,
 
-    #[command(about = "Run read-only health checks on config, links, and packages")]
+    #[command(about = "Check config, links, packages and toolchains")]
     Doctor,
 
     #[command(about = "Undo last apply operation")]
@@ -192,8 +225,22 @@ pub enum HostCommands {
 
 impl Cli {
     pub fn run(&self) -> anyhow::Result<()> {
+        if self.dry_run
+            && matches!(
+                &self.command,
+                Commands::Init { .. }
+                    | Commands::Edit { .. }
+                    | Commands::Secrets(SecretsCommands::Set { .. } | SecretsCommands::Rm { .. })
+            )
+        {
+            anyhow::bail!("This command does not support --dry-run. No changes were made.");
+        }
         match &self.command {
-            Commands::Apply { only, skip } => self.run_apply(only, skip),
+            Commands::Apply(options) => self.run_apply(options),
+            Commands::Sync(options) => self.run_sync(options),
+            Commands::Update => self.run_tasks(None),
+            Commands::Run { name } => self.run_tasks(Some(name)),
+            Commands::Adopt { target, source } => self.run_adopt(target, source.as_deref()),
             Commands::Diff => self.run_diff(),
             Commands::Status => self.run_status(),
             Commands::Doctor => self.run_doctor(),
@@ -208,6 +255,22 @@ impl Cli {
     }
 
     fn find_config(&self) -> anyhow::Result<PathBuf> {
+        if let Some(branch) = &self.branch {
+            let config = self.repo_dir()?.join("mimic.toml");
+            if !config.is_file() {
+                anyhow::bail!(
+                    "No initialized config for branch '{branch}' at {}. Run mimic init <repo> --branch {branch} first.",
+                    config.display()
+                );
+            }
+            if self.config.as_ref().is_some_and(|path| path != &config) {
+                eprintln!(
+                    "Using branch '{branch}' config {} in place of --config",
+                    config.display()
+                );
+            }
+            return Ok(config);
+        }
         if let Some(config_path) = &self.config {
             return Ok(config_path.clone());
         }
@@ -219,26 +282,14 @@ impl Cli {
 
         if let Some(base_dirs) = directories::BaseDirs::new() {
             let home = base_dirs.home_dir();
-            let mut candidates = Vec::new();
-
-            if let Some(branch) = &self.branch {
-                candidates.push(
-                    base_dirs
-                        .config_dir()
-                        .join("mimic/repos")
-                        .join(branch)
-                        .join("mimic.toml"),
-                );
-            }
-
-            candidates.extend([
+            let candidates = [
                 home.join("mimic.toml"),
                 base_dirs.config_dir().join("mimic/mimic.toml"),
                 base_dirs.config_dir().join("mimic/config.toml"),
                 base_dirs.config_dir().join("mimic/repo/mimic.toml"),
                 home.join(".dots/mimic.toml"),
                 home.join(".dotfiles/mimic.toml"),
-            ]);
+            ];
 
             for candidate in candidates {
                 if candidate.exists() {
@@ -247,15 +298,8 @@ impl Cli {
             }
         }
 
-        let branch_hint = self
-            .branch
-            .as_ref()
-            .map(|branch| format!("\n  - ~/.config/mimic/repos/{}/mimic.toml", branch))
-            .unwrap_or_default();
-
         Err(anyhow::anyhow!(
-            "Config file not found. Searched:\n  - ./mimic.toml\n  - ~/mimic.toml\n  - ~/.config/mimic/mimic.toml\n  - ~/.config/mimic/config.toml\n  - ~/.config/mimic/repo/mimic.toml{}\n  - ~/.dots/mimic.toml\n  - ~/.dotfiles/mimic.toml\n\nUse --config to specify a custom path, or run 'mimic init <repo>' to get started.",
-            branch_hint
+            "Config file not found. Searched:\n  - ./mimic.toml\n  - ~/mimic.toml\n  - ~/.config/mimic/mimic.toml\n  - ~/.config/mimic/config.toml\n  - ~/.config/mimic/repo/mimic.toml\n  - ~/.dots/mimic.toml\n  - ~/.dotfiles/mimic.toml\n\nUse --config to specify a custom path, or run 'mimic init <repo>' to get started."
         ))
     }
 
@@ -278,7 +322,11 @@ impl Cli {
         }
 
         if let Some(config_dir) = directories::BaseDirs::new() {
-            return config_dir.config_dir().join("mimic").join("state.toml");
+            let root = config_dir.config_dir().join("mimic");
+            return match &self.branch {
+                Some(branch) => root.join("states").join(branch).join("state.toml"),
+                None => root.join("state.toml"),
+            };
         }
 
         PathBuf::from(".mimic/state.toml")
@@ -290,7 +338,9 @@ impl Cli {
 
     fn load_options(&self) -> crate::config::LoadOptions {
         crate::config::LoadOptions {
-            offline: self.offline,
+            offline: self.offline
+                || self.dry_run
+                || matches!(self.command, Commands::Doctor | Commands::Diff),
         }
     }
 
@@ -346,8 +396,11 @@ impl Cli {
     }
 
     fn resolve_config_and_host(&self) -> anyhow::Result<(Config, Option<String>)> {
-        let config_path = self.find_config()?;
-        let base_config = self.load_config(&config_path)?;
+        self.resolve_config_at(&self.find_config()?)
+    }
+
+    fn resolve_config_at(&self, config_path: &Path) -> anyhow::Result<(Config, Option<String>)> {
+        let base_config = self.load_config(config_path)?;
 
         match self.resolve_host(base_config)? {
             HostResolution::NoHosts(config) => Ok((config, None)),
@@ -659,15 +712,6 @@ impl Cli {
         Ok(())
     }
 
-    /// Get the roles for the resolved host, including inherited roles.
-    fn get_host_roles(config: &Config, host_name: &Option<String>) -> Vec<String> {
-        if let Some(name) = host_name {
-            config.resolved_host_roles(name).unwrap_or_default()
-        } else {
-            vec![]
-        }
-    }
-
     /// Build a HostContext from the resolved host, with safe fallback.
     fn build_host_context(config: &Config, host_name: &Option<String>) -> HostContext {
         if let Some(name) = host_name
@@ -682,581 +726,6 @@ impl Cli {
             name: host_name.as_deref().unwrap_or("default").to_string(),
             roles: vec![],
         }
-    }
-
-    /// Filter a config by roles, returning only dotfiles and packages that apply.
-    fn filter_config_by_roles(config: Config, host_roles: &[String]) -> Config {
-        let filtered_dotfiles: Vec<_> = config
-            .dotfiles
-            .iter()
-            .filter(|df| should_apply_for_roles(&df.only_roles, &df.skip_roles, host_roles))
-            .cloned()
-            .collect();
-
-        // Normalize first so brew/cask/zb shorthand lists are included
-        let normalized = config.packages.normalized();
-        let filtered_packages: Vec<_> = normalized
-            .homebrew
-            .iter()
-            .filter(|pkg| should_apply_for_roles(&pkg.only_roles, &pkg.skip_roles, host_roles))
-            .cloned()
-            .collect();
-        let filtered_zb: Vec<_> = normalized
-            .zerobrew
-            .iter()
-            .filter(|pkg| should_apply_for_roles(&pkg.only_roles, &pkg.skip_roles, host_roles))
-            .cloned()
-            .collect();
-
-        Config {
-            extends: Vec::new(),
-            variables: config.variables,
-            dotfiles: filtered_dotfiles,
-            packages: crate::config::Packages {
-                homebrew: filtered_packages,
-                brew: Vec::new(),
-                cask: Vec::new(),
-                zerobrew: filtered_zb,
-                zb: Vec::new(),
-            },
-            hosts: config.hosts,
-            hooks: config.hooks,
-            secrets: config.secrets,
-            mise: config.mise,
-        }
-    }
-
-    fn run_diff(&self) -> anyhow::Result<()> {
-        let (config, host_name) = self.resolve_config_and_host()?;
-        let host_ctx = Self::build_host_context(&config, &host_name);
-        let host_roles = Self::get_host_roles(&config, &host_name);
-        let filtered_config = Self::filter_config_by_roles(config, &host_roles);
-
-        let state = State::load(self.get_state_path()).unwrap_or_else(|_| State::new());
-
-        let diff_engine = DiffEngine::new();
-        let mut changes = diff_engine.diff_dotfiles(&filtered_config, Some(&host_ctx))?;
-        changes.extend(diff_engine.diff_packages(&filtered_config)?);
-        changes.extend(Self::orphan_changes(&Self::find_orphans(
-            &state,
-            &filtered_config,
-        )));
-
-        if changes.is_empty() {
-            println!("{}", "No changes detected.".bright_black());
-            return Ok(());
-        }
-
-        println!("{}", "Changes:".bold());
-        for change in &changes {
-            println!("{}", change.format());
-        }
-
-        let add_count = changes
-            .iter()
-            .filter(|c| matches!(c, Change::Add { .. }))
-            .count();
-        let modify_count = changes
-            .iter()
-            .filter(|c| matches!(c, Change::Modify { .. }))
-            .count();
-        let remove_count = changes
-            .iter()
-            .filter(|c| matches!(c, Change::Remove { .. }))
-            .count();
-
-        if add_count > 0 || modify_count > 0 || remove_count > 0 {
-            println!();
-            println!(
-                "{} {} to add, {} to modify, {} to remove",
-                "Summary:".bold(),
-                add_count.to_string().green(),
-                modify_count.to_string().yellow(),
-                remove_count.to_string().red()
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Save state, printing a warning instead of failing. Used on early exits
-    /// from apply so already-completed work is never lost from tracking.
-    fn save_state_best_effort(state: &State, state_path: &Path) {
-        if let Err(e) = state.save(state_path) {
-            eprintln!("{} Failed to save state: {}", "Warning:".yellow(), e);
-        }
-    }
-
-    /// Compute state entries whose target is no longer produced by the
-    /// (role-filtered) config — these were linked by a previous apply and
-    /// should be cleaned up.
-    fn find_orphans(state: &State, filtered_config: &Config) -> Vec<crate::state::DotfileState> {
-        let desired: std::collections::HashSet<String> = filtered_config
-            .dotfiles
-            .iter()
-            .filter_map(|d| crate::expand::expand_path_str(&d.target).ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
-        state
-            .dotfiles
-            .iter()
-            .filter(|d| !desired.contains(&d.target))
-            .cloned()
-            .collect()
-    }
-
-    /// Preview entries for orphaned state dotfiles, shown by diff and apply.
-    fn orphan_changes(orphans: &[crate::state::DotfileState]) -> Vec<Change> {
-        orphans
-            .iter()
-            .map(|orphan| Change::Remove {
-                resource_type: crate::diff::ResourceType::Dotfile,
-                description: orphan.target.clone(),
-                reason: "removed from config".to_string(),
-            })
-            .collect()
-    }
-
-    /// Restore a backup into a now-free target slot. Directory backups were
-    /// created with rename, so they move back; file backups copy, then the
-    /// backup file is removed best-effort (the restore already succeeded).
-    fn restore_backup(backup_path: &Path, target: &Path) -> std::io::Result<()> {
-        if backup_path.is_dir() {
-            std::fs::rename(backup_path, target)
-        } else {
-            std::fs::copy(backup_path, target)?;
-            let _ = std::fs::remove_file(backup_path);
-            Ok(())
-        }
-    }
-
-    /// Remove symlinks recorded in state whose dotfile entry no longer exists
-    /// in the config: delete the mimic-created symlink, restore any backup,
-    /// clean up the rendered file, and untrack the entry.
-    fn cleanup_orphans(&self, orphans: &[crate::state::DotfileState], state: &mut State) {
-        for orphan in orphans {
-            let target = PathBuf::from(&orphan.target);
-            let present = target.exists() || target.is_symlink();
-
-            if present && !Self::is_mimic_symlink(&target, orphan) {
-                println!(
-                    "  {} Untracking {}: not a mimic-managed symlink (left in place)",
-                    "⚠".yellow(),
-                    target.display()
-                );
-                state.remove_dotfile(&orphan.target);
-                continue;
-            }
-
-            if present {
-                if let Err(e) = std::fs::remove_file(&target) {
-                    eprintln!(
-                        "  {} Failed to remove orphaned symlink {}: {}",
-                        "✗".red(),
-                        target.display(),
-                        e
-                    );
-                    continue; // keep tracking it so a later apply can retry
-                }
-                println!(
-                    "  {} Removed orphaned symlink: {}",
-                    "✓".green(),
-                    target.display()
-                );
-
-                if let Some(backup_path) = orphan.backup_path.as_deref().map(Path::new)
-                    && backup_path.exists()
-                {
-                    match Self::restore_backup(backup_path, &target) {
-                        Ok(()) => {
-                            println!("  {} Restored backup: {}", "✓".green(), target.display());
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "  {} Failed to restore backup for {}: {}",
-                                "✗".red(),
-                                target.display(),
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Remove the rendered file unless another state entry still uses it
-            if let Some(rendered) = &orphan.rendered_path {
-                let still_used = state.dotfiles.iter().any(|d| {
-                    d.target != orphan.target
-                        && d.rendered_path.as_deref() == Some(rendered.as_str())
-                });
-                if !still_used {
-                    let rendered_path = PathBuf::from(rendered);
-                    if rendered_path.exists()
-                        && let Err(e) = std::fs::remove_file(&rendered_path)
-                        && self.verbose
-                    {
-                        eprintln!(
-                            "  {} Failed to remove rendered file {}: {}",
-                            "⚠".yellow(),
-                            rendered_path.display(),
-                            e
-                        );
-                    }
-                }
-            }
-
-            state.remove_dotfile(&orphan.target);
-        }
-    }
-
-    fn run_apply(&self, only: &[ApplySection], skip: &[ApplySection]) -> anyhow::Result<()> {
-        let enabled = |section: ApplySection| {
-            (only.is_empty() || only.contains(&section)) && !skip.contains(&section)
-        };
-
-        let (config, host_name) = self.resolve_config_and_host()?;
-        let host_ctx = Self::build_host_context(&config, &host_name);
-
-        // Filter config by roles for diff preview (must match what we actually apply)
-        let host_roles = Self::get_host_roles(&config, &host_name);
-        let filtered_for_diff = Self::filter_config_by_roles(config.clone(), &host_roles);
-
-        let state_path = self.get_state_path();
-        let mut state = State::load(&state_path).unwrap_or_else(|_| State::new());
-
-        let orphans = if enabled(ApplySection::Dotfiles) {
-            Self::find_orphans(&state, &filtered_for_diff)
-        } else {
-            Vec::new()
-        };
-
-        let diff_engine = DiffEngine::new();
-        let mut changes = Vec::new();
-        if enabled(ApplySection::Dotfiles) {
-            changes.extend(diff_engine.diff_dotfiles(&filtered_for_diff, Some(&host_ctx))?);
-        }
-        if enabled(ApplySection::Packages) {
-            changes.extend(diff_engine.diff_packages(&filtered_for_diff)?);
-        }
-        changes.extend(Self::orphan_changes(&orphans));
-
-        // With an explicit --only hooks/mise, an empty diff is expected — the
-        // point is to run just those sections.
-        let sections_without_diff = !only.is_empty()
-            && ((enabled(ApplySection::Hooks) && !config.hooks.is_empty())
-                || (enabled(ApplySection::Mise) && !config.mise.tools.is_empty()));
-
-        if changes.is_empty() && !sections_without_diff {
-            println!("{}", "No changes to apply.".bright_black());
-            return Ok(());
-        }
-
-        if !changes.is_empty() {
-            println!("{}", "Changes to apply:".bold());
-            for change in &changes {
-                println!("{}", change.format());
-            }
-        }
-
-        if self.dry_run {
-            println!();
-            println!("{}", "Dry-run mode: No changes were made.".yellow());
-            return Ok(());
-        }
-
-        if !self.yes && !changes.is_empty() {
-            println!();
-            use dialoguer::Confirm;
-            let proceed = Confirm::new()
-                .with_prompt("Apply these changes?")
-                .default(false)
-                .interact()?;
-
-            if !proceed {
-                println!("{}", "Aborted.".yellow());
-                return Ok(());
-            }
-        }
-
-        state.active_host = host_name.clone();
-
-        println!();
-        println!("{}", "Applying changes...".bold());
-
-        let mut apply_to_all: Option<ApplyToAllChoice> = if self.yes {
-            Some(ApplyToAllChoice::Backup)
-        } else {
-            None
-        };
-
-        if !orphans.is_empty() {
-            self.cleanup_orphans(&orphans, &mut state);
-        }
-
-        let dotfiles_to_link = if enabled(ApplySection::Dotfiles) {
-            config.dotfiles.as_slice()
-        } else {
-            &[]
-        };
-        for dotfile in dotfiles_to_link {
-            if !should_apply_for_roles(&dotfile.only_roles, &dotfile.skip_roles, &host_ctx.roles) {
-                if self.verbose {
-                    println!(
-                        "  {} {} (role mismatch)",
-                        "↷".bright_black(),
-                        dotfile.target
-                    );
-                }
-                continue;
-            }
-
-            if self.verbose {
-                println!(
-                    "  {} {} → {}",
-                    "Linking:".bright_black(),
-                    dotfile.source,
-                    dotfile.target
-                );
-            }
-
-            match apply_dotfile(dotfile, &config, &host_ctx, &mut state, &mut apply_to_all) {
-                Ok(()) => {
-                    println!("  {} {}", "✓".green(), dotfile.target);
-                }
-                Err(e) => {
-                    eprintln!("  {} {} - {}", "✗".red(), dotfile.target, e);
-                    if !self.yes {
-                        use dialoguer::Confirm;
-                        let continue_on_error = Confirm::new()
-                            .with_prompt("Continue with remaining dotfiles?")
-                            .default(true)
-                            .interact()?;
-
-                        if !continue_on_error {
-                            // Persist what was already applied so undo/status
-                            // still know about it.
-                            Self::save_state_best_effort(&state, &state_path);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        }
-
-        let homebrew = HomebrewManager::new();
-        let normalized_packages = config.packages.normalized();
-
-        // Partition packages into formulae (batch install) and casks (install one at a time)
-        let mut formulae: Vec<&str> = Vec::new();
-        let mut casks: Vec<&config::Package> = Vec::new();
-
-        let packages_to_install = if enabled(ApplySection::Packages) {
-            normalized_packages.homebrew.as_slice()
-        } else {
-            &[]
-        };
-        for package in packages_to_install {
-            if !should_apply_for_roles(&package.only_roles, &package.skip_roles, &host_ctx.roles) {
-                if self.verbose {
-                    println!("  {} {} (role mismatch)", "↷".bright_black(), package.name);
-                }
-                continue;
-            }
-
-            if package.pkg_type == "cask" {
-                casks.push(package);
-            } else {
-                formulae.push(&package.name);
-            }
-        }
-
-        // Batch install all formulae with a single `brew install x y z` call
-        if !formulae.is_empty() {
-            if self.verbose {
-                println!(
-                    "  {} {} formulae: {}",
-                    "Installing:".bright_black(),
-                    formulae.len(),
-                    formulae.join(", ")
-                );
-            }
-
-            match homebrew.install_many_formulae(&formulae, &mut state) {
-                Ok(installed) => {
-                    for name in &installed {
-                        println!("  {} brew formula: {}", "✓".green(), name);
-                    }
-                    // Also print already-installed formulae that were skipped
-                    for name in &formulae {
-                        if !installed.iter().any(|i| i == name) {
-                            println!("  {} brew formula: {}", "✓".green(), name);
-                        }
-                    }
-                }
-                Err(errors) => {
-                    for (cmd, e) in &errors {
-                        eprintln!("  {} {} - {}", "✗".red(), cmd, e);
-                    }
-                    if !self.yes {
-                        use dialoguer::Confirm;
-                        let continue_on_error = Confirm::new()
-                            .with_prompt("Continue with remaining packages?")
-                            .default(true)
-                            .interact()?;
-
-                        if !continue_on_error {
-                            // Persist what was already applied so undo/status
-                            // still know about it.
-                            Self::save_state_best_effort(&state, &state_path);
-                            return Err(errors.into_iter().next().unwrap().1);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Install casks one at a time (they may need interactive prompts)
-        for package in &casks {
-            if self.verbose {
-                println!("  {} {} (cask)", "Installing:".bright_black(), package.name);
-            }
-
-            match homebrew.install_cask(&package.name, &mut state) {
-                Ok(()) => {
-                    println!("  {} brew cask: {}", "✓".green(), package.name);
-                }
-                Err(e) => {
-                    eprintln!("  {} {} - {}", "✗".red(), package.name, e);
-                    if !self.yes {
-                        use dialoguer::Confirm;
-                        let continue_on_error = Confirm::new()
-                            .with_prompt("Continue with remaining packages?")
-                            .default(true)
-                            .interact()?;
-
-                        if !continue_on_error {
-                            // Persist what was already applied so undo/status
-                            // still know about it.
-                            Self::save_state_best_effort(&state, &state_path);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Install zerobrew packages
-        let zb_packages: Vec<&str> = if enabled(ApplySection::Packages) {
-            normalized_packages
-                .zerobrew
-                .iter()
-                .filter(|p| should_apply_for_roles(&p.only_roles, &p.skip_roles, &host_ctx.roles))
-                .map(|p| p.name.as_str())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        if !zb_packages.is_empty() {
-            if self.verbose {
-                println!(
-                    "  {} {} zerobrew packages: {}",
-                    "Installing:".bright_black(),
-                    zb_packages.len(),
-                    zb_packages.join(", ")
-                );
-            }
-
-            let zerobrew = ZerobrewManager::new();
-            match zerobrew.install_many(&zb_packages, &mut state) {
-                Ok(installed) => {
-                    for name in &installed {
-                        println!("  {} zb: {}", "✓".green(), name);
-                    }
-                    for name in &zb_packages {
-                        if !installed.iter().any(|i| i == name) {
-                            println!("  {} zb: {}", "✓".green(), name);
-                        }
-                    }
-                }
-                Err(errors) => {
-                    for (cmd, e) in &errors {
-                        eprintln!("  {} {} - {}", "✗".red(), cmd, e);
-                    }
-                    if !self.yes {
-                        use dialoguer::Confirm;
-                        let continue_on_error = Confirm::new()
-                            .with_prompt("Continue with remaining packages?")
-                            .default(true)
-                            .interact()?;
-
-                        if !continue_on_error {
-                            // Persist what was already applied so undo/status
-                            // still know about it.
-                            Self::save_state_best_effort(&state, &state_path);
-                            return Err(errors.into_iter().next().unwrap().1);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Write the declared [mise] tools to mise's config before hooks run,
-        // so a `mise` hook installs the tool set from this apply, not a stale one.
-        if enabled(ApplySection::Mise) && !config.mise.tools.is_empty() {
-            println!();
-            if let Err(e) = crate::mise::generate_mise_config(&config) {
-                eprintln!("  {} Failed to write mise config: {}", "✗".red(), e);
-                Self::save_state_best_effort(&state, &state_path);
-                return Err(e);
-            }
-        }
-
-        if enabled(ApplySection::Hooks) && !config.hooks.is_empty() {
-            println!();
-            println!("{}", "Running activation hooks...".bright_cyan().bold());
-
-            match hooks::execute_hooks(&config.hooks, &host_ctx.roles, self.verbose) {
-                Ok(()) => {
-                    println!();
-                    println!("{}", "✓ All hooks completed successfully".green());
-                    state.hooks = config.hooks.clone();
-                }
-                Err(e) => {
-                    eprintln!();
-                    eprintln!("{} Hook execution failed: {}", "✗".red(), e);
-                    if !self.yes {
-                        use dialoguer::Confirm;
-                        let continue_on_error = Confirm::new()
-                            .with_prompt("Continue with saving state?")
-                            .default(true)
-                            .interact()?;
-
-                        if !continue_on_error {
-                            // Persist what was already applied so undo/status
-                            // still know about it.
-                            Self::save_state_best_effort(&state, &state_path);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        }
-
-        state
-            .save(&state_path)
-            .map_err(|e| anyhow::anyhow!("Failed to save state: {}", e))?;
-
-        println!();
-        println!("{}", "✓ Successfully applied configuration".green().bold());
-        println!(
-            "  {}: {}",
-            "State saved to".bright_black(),
-            state_path.display()
-        );
-
-        Ok(())
     }
 
     fn run_status(&self) -> anyhow::Result<()> {
@@ -1291,88 +760,31 @@ impl Cli {
         let mut drift_details = Vec::new();
 
         for dotfile in &state.dotfiles {
-            let target_path = PathBuf::from(&dotfile.target);
-            let source_path = PathBuf::from(&dotfile.source);
-
-            // For template dotfiles, the symlink points to the rendered file,
-            // not the original source template.
-            let expected_path = if let Some(ref rendered) = dotfile.rendered_path {
-                PathBuf::from(rendered)
-            } else {
-                source_path.clone()
-            };
-
-            if !target_path.exists() {
-                drift_details.push(format!(
-                    "  {} {} (missing)",
-                    "✗".red(),
-                    target_path.display()
-                ));
-                dotfiles_drift += 1;
-            } else if !target_path.is_symlink() {
-                drift_details.push(format!(
-                    "  {} {} (not a symlink)",
-                    "✗".red(),
-                    target_path.display()
-                ));
-                dotfiles_drift += 1;
-            } else {
-                match std::fs::read_link(&target_path) {
-                    Ok(actual_target) => {
-                        let canonical_actual = match actual_target.canonicalize() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                drift_details.push(format!(
-                                    "  {} {} (broken link)",
-                                    "✗".red(),
-                                    target_path.display()
-                                ));
-                                dotfiles_drift += 1;
-                                continue;
-                            }
-                        };
-
-                        let canonical_expected = match expected_path.canonicalize() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                drift_details.push(format!(
-                                    "  {} {} (source missing: {})",
-                                    "✗".red(),
-                                    target_path.display(),
-                                    expected_path.display()
-                                ));
-                                dotfiles_drift += 1;
-                                continue;
-                            }
-                        };
-
-                        if canonical_actual != canonical_expected {
-                            drift_details.push(format!(
-                                "  {} {} (points to {} instead of {})",
-                                "✗".yellow(),
-                                target_path.display(),
-                                actual_target.display(),
-                                expected_path.display()
-                            ));
-                            dotfiles_drift += 1;
-                        } else {
-                            dotfiles_ok += 1;
-                            if self.verbose {
-                                println!("  {} {}", "✓".green(), target_path.display());
-                            }
-                        }
+            let target = Path::new(&dotfile.target);
+            let expected = Path::new(dotfile.rendered_path.as_ref().unwrap_or(&dotfile.source));
+            let reason = match LinkStatus::inspect(target, expected) {
+                Ok(LinkStatus::Correct) => {
+                    dotfiles_ok += 1;
+                    if self.verbose {
+                        println!("  {} {}", "✓".green(), target.display());
                     }
-                    Err(e) => {
-                        drift_details.push(format!(
-                            "  {} {} (error reading link: {})",
-                            "✗".red(),
-                            target_path.display(),
-                            e
-                        ));
-                        dotfiles_drift += 1;
-                    }
+                    continue;
                 }
-            }
+                Ok(LinkStatus::Missing) => "missing".into(),
+                Ok(LinkStatus::NotSymlink) => "not a symlink".into(),
+                Ok(LinkStatus::Broken) => "broken link".into(),
+                Ok(LinkStatus::ExpectedMissing) => {
+                    format!("source missing: {}", expected.display())
+                }
+                Ok(LinkStatus::Wrong(actual)) => format!(
+                    "points to {} instead of {}",
+                    actual.display(),
+                    expected.display()
+                ),
+                Err(e) => format!("error reading link: {e}"),
+            };
+            drift_details.push(format!("  {} {} ({reason})", "✗".red(), target.display()));
+            dotfiles_drift += 1;
         }
 
         let homebrew = HomebrewManager::new();
@@ -1383,18 +795,18 @@ impl Cli {
         // Fetch each manager's installed list once instead of shelling out per
         // package. Brew entries can be formulae or casks, so both lists are
         // included. A missing manager binary means nothing is installed.
-        let brew_installed: Option<anyhow::Result<Vec<String>>> = state
+        let brew_installed: Option<anyhow::Result<HashSet<String>>> = state
             .packages
             .iter()
             .any(|p| p.manager == "brew")
             .then(|| homebrew.list_installed_any())
-            .map(|r| r.map(|opt| opt.unwrap_or_default()));
-        let zb_installed: Option<anyhow::Result<Vec<String>>> = state
+            .map(|r| r.map(|opt| opt.unwrap_or_default().into_iter().collect()));
+        let zb_installed: Option<anyhow::Result<HashSet<String>>> = state
             .packages
             .iter()
             .any(|p| p.manager == "zb")
             .then(|| zerobrew.try_list_installed())
-            .map(|r| r.map(|opt| opt.unwrap_or_default()));
+            .map(|r| r.map(|opt| opt.unwrap_or_default().into_iter().collect()));
 
         for package in &state.packages {
             let lookup = match package.manager.as_str() {
@@ -1405,7 +817,7 @@ impl Cli {
             let Some(result) = lookup else { continue };
 
             match result {
-                Ok(installed) if installed.iter().any(|p| p == &package.name) => {
+                Ok(installed) if installed.contains(&package.name) => {
                     packages_ok += 1;
                     if self.verbose {
                         println!("  {} {}: {}", "✓".green(), package.manager, package.name);
@@ -1545,17 +957,20 @@ impl Cli {
                 }
                 Ok(HostResolution::Unmatched { requested, base }) => {
                     warnings.push(Self::unmatched_host_message(&requested));
-                    resolved = Some((base, None));
+                    resolved = Some((base, Some(requested)));
                 }
                 Err(e) => problems.push(e.to_string()),
             }
         }
 
         let state_path = self.get_state_path();
-        let state = State::load(&state_path).unwrap_or_else(|_| State::new());
+        let state = State::load(&state_path).unwrap_or_else(|error| {
+            problems.push(format!("Failed to load state: {error}"));
+            State::new()
+        });
 
-        if let Some((config, host_name)) = &resolved {
-            if let (Some(active), Some(current)) = (&state.active_host, host_name)
+        if let Some((mut config, host_name)) = resolved {
+            if let (Some(active), Some(current)) = (&state.active_host, &host_name)
                 && active != current
             {
                 warnings.push(format!(
@@ -1564,21 +979,18 @@ impl Cli {
                 ));
             }
 
-            let host_ctx = Self::build_host_context(config, host_name);
-            let host_roles = Self::get_host_roles(config, host_name);
-            let filtered = Self::filter_config_by_roles(config.clone(), &host_roles);
-
-            // Dotfile link health + template drift (via the diff engine)
-            let diff_engine = DiffEngine::new();
-            match diff_engine.diff_dotfiles(&filtered, Some(&host_ctx)) {
-                Ok(changes) => {
-                    // The diff engine already classifies dotfile trouble:
-                    // broken symlinks, hijacked targets, and template drift
-                    // all arrive as Modify with a reason. Add just means the
-                    // link hasn't been created yet.
+            let host_ctx = Self::build_host_context(&config, &host_name);
+            let renderer = crate::template::TemplateRenderer::new(&config.variables, &host_ctx);
+            let mut inputs = crate::hooks::HookInputs::default();
+            match apply::Dotfiles::inspect(&config, &host_ctx, &renderer, &state) {
+                Ok(dotfiles) => {
+                    match dotfiles.hook_inputs(&config.hooks, false) {
+                        Ok(changed) => inputs = changed,
+                        Err(e) => problems.push(format!("hook inputs could not be checked: {e}")),
+                    }
                     let mut healthy = 0;
-                    for change in changes {
-                        match change {
+                    for check in &dotfiles.checks {
+                        match check.change() {
                             Change::AlreadyCorrect { .. } => healthy += 1,
                             Change::Add { description, .. } => {
                                 warnings.push(format!(
@@ -1591,7 +1003,7 @@ impl Cli {
                                 reason,
                                 ..
                             } => {
-                                problems.push(format!("{} — {}", description, reason));
+                                problems.push(format!("{description} - {reason}"));
                             }
                             Change::Remove { .. } => {}
                         }
@@ -1599,77 +1011,92 @@ impl Cli {
                     if healthy > 0 {
                         ok(&format!("{} dotfile(s) linked correctly", healthy));
                     }
-                }
-                Err(e) => problems.push(format!("dotfile check failed: {}", e)),
-            }
+                    for orphan in &dotfiles.orphans {
+                        warnings.push(format!(
+                            "orphaned state entry: {} (removed from config, next 'mimic apply' cleans it up)",
+                            orphan.target
+                        ));
+                    }
 
-            // State entries whose target left the config
-            for orphan in Self::find_orphans(&state, &filtered) {
-                warnings.push(format!(
-                    "orphaned state entry: {} (removed from config; next 'mimic apply' cleans it up)",
-                    orphan.target
-                ));
-            }
-
-            // Rendered files no longer referenced by state or config templates
-            if let Ok(rendered_dir) = crate::linker::rendered_dir()
-                && rendered_dir.is_dir()
-            {
-                let mut expected: std::collections::HashSet<PathBuf> = state
-                    .dotfiles
-                    .iter()
-                    .filter_map(|d| d.rendered_path.as_ref())
-                    .map(PathBuf::from)
-                    .collect();
-                for dotfile in filtered.dotfiles.iter().filter(|d| d.is_template()) {
-                    if let Ok(source) = crate::expand::expand_path_str(&dotfile.source)
-                        && let Ok(rendered) = crate::linker::rendered_path_for(&source)
+                    // Rendered files no longer referenced by state or config templates
+                    if let Ok(rendered_dir) = crate::linker::rendered_dir()
+                        && rendered_dir.is_dir()
                     {
-                        expected.insert(rendered);
-                    }
-                }
+                        let mut expected: std::collections::HashSet<PathBuf> = state
+                            .dotfiles
+                            .iter()
+                            .filter_map(|d| d.rendered_path.as_ref())
+                            .map(PathBuf::from)
+                            .collect();
+                        expected.extend(
+                            dotfiles
+                                .checks
+                                .into_iter()
+                                .filter_map(|check| check.link.rendered),
+                        );
 
-                if let Ok(entries) = std::fs::read_dir(&rendered_dir) {
-                    for entry in entries.filter_map(|e| e.ok()) {
-                        if !expected.contains(&entry.path()) {
-                            warnings.push(format!(
-                                "orphaned rendered file: {} (safe to delete)",
-                                entry.path().display()
-                            ));
+                        if let Ok(entries) = std::fs::read_dir(&rendered_dir) {
+                            for entry in entries.filter_map(|e| e.ok()) {
+                                if !expected.contains(&entry.path()) {
+                                    warnings.push(format!(
+                                        "orphaned rendered file: {} (check other workspaces before deleting)",
+                                        entry.path().display()
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
+                Err(e) => problems.push(format!("dotfile check failed: {e}")),
             }
 
-            // Declared packages that aren't installed
-            match diff_engine.diff_packages(&filtered) {
-                Ok(changes) => {
-                    let missing: Vec<String> = changes
-                        .iter()
-                        .filter_map(|c| match c {
-                            Change::Add { description, .. } => Some(description.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    let total = changes.len();
-                    if missing.is_empty() {
-                        if total > 0 {
-                            ok(&format!("{} package(s) installed", total));
-                        }
-                    } else {
-                        for name in missing {
-                            warnings.push(format!(
-                                "package declared but not installed: {} (run 'mimic apply --only packages')",
-                                name
-                            ));
-                        }
+            inputs.mise |= match crate::mise::pending(&config) {
+                Ok(Some(_)) => {
+                    warnings.push(
+                        "mise config needs regeneration (run 'mimic apply --only mise')".into(),
+                    );
+                    true
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    problems.push(format!("mise check failed: {e}"));
+                    false
+                }
+            };
+            match crate::hooks::HookPlan::build(
+                &config.hooks,
+                &host_ctx,
+                &state,
+                crate::hooks::Selection::Doctor,
+                inputs,
+            ) {
+                Ok(plan) => {
+                    for action in plan.labels() {
+                        warnings.push(format!("pending tool setup: {action}"));
+                    }
+                }
+                Err(e) => problems.push(format!("hook check failed: {e:#}")),
+            }
+
+            config.packages.normalize();
+            let mut inventory = PackageInventory::default();
+            match inventory.check(&config.packages, Some(&host_ctx.roles)) {
+                Ok(checks) => {
+                    if !checks.is_empty() && checks.iter().all(|p| p.installed) {
+                        ok(&format!("{} package(s) installed", checks.len()));
+                    }
+                    for package in checks.iter().filter(|p| !p.installed) {
+                        warnings.push(format!(
+                            "package declared but not installed: {} ({}) (run 'mimic apply --only packages')",
+                            package.name, package.kind.label()
+                        ));
                     }
                 }
                 Err(e) => warnings.push(format!("package check failed: {}", e)),
             }
 
             // Installed-but-undeclared packages (informational)
-            match Self::unmanaged_packages(config) {
+            match Self::unmanaged_packages(&config.packages, &mut inventory) {
                 Ok((formulas, casks, zb)) => {
                     let total = formulas.len() + casks.len() + zb.len();
                     if total == 0 {
@@ -1734,44 +1161,14 @@ impl Cli {
         Ok(())
     }
 
-    /// Check whether `target` is still the symlink mimic created for this
-    /// state entry, i.e. it points at the recorded source or rendered file.
-    fn is_mimic_symlink(target: &Path, dotfile: &crate::state::DotfileState) -> bool {
-        if !target.is_symlink() {
-            return false;
-        }
-        let Ok(dest) = std::fs::read_link(target) else {
-            return false;
-        };
-        let matches = |recorded: &str| {
-            if dest == Path::new(recorded) {
-                return true;
-            }
-            match (
-                std::fs::canonicalize(&dest),
-                std::fs::canonicalize(recorded),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            }
-        };
-        matches(&dotfile.source) || dotfile.rendered_path.as_deref().is_some_and(matches)
-    }
-
     fn run_undo(&self) -> anyhow::Result<()> {
         let state_path = self.get_state_path();
 
-        let state = match State::load(&state_path) {
-            Ok(state) if state.dotfiles.is_empty() && state.packages.is_empty() => {
-                println!("{}", "Nothing to undo.".yellow());
-                return Ok(());
-            }
-            Ok(state) => state,
-            Err(_) => {
-                println!("{}", "Nothing to undo.".yellow());
-                return Ok(());
-            }
-        };
+        let state = State::load(&state_path).context("Failed to load state")?;
+        if state.dotfiles.is_empty() && state.packages.is_empty() {
+            println!("{}", "Nothing to undo.".yellow());
+            return Ok(());
+        }
 
         if self.verbose {
             println!(
@@ -1781,6 +1178,24 @@ impl Cli {
             );
         }
 
+        if self.dry_run {
+            for entry in &state.dotfiles {
+                let target = Path::new(&entry.target);
+                let action = if entry.manages(target) {
+                    "Unlink"
+                } else if target.is_symlink() || target.try_exists()? {
+                    "Leave local replacement"
+                } else {
+                    "Already absent"
+                };
+                println!("  {action} {}", target.display());
+                if let Some(backup) = &entry.backup_path {
+                    println!("    Backup: {backup}");
+                }
+            }
+            println!("Dry-run mode: No changes were made.");
+            return Ok(());
+        }
         println!("{}", "Undoing last apply operation...".bold());
         println!();
 
@@ -1801,7 +1216,7 @@ impl Cli {
             // leave it alone instead of destroying their data.
             let mut target_slot_free = true;
             if target.exists() || target.is_symlink() {
-                if Self::is_mimic_symlink(&target, dotfile) {
+                if dotfile.manages(&target) {
                     match std::fs::remove_file(&target) {
                         Ok(()) => {
                             symlinks_removed += 1;
@@ -1847,8 +1262,8 @@ impl Cli {
             if let Some(backup_path_str) = &dotfile.backup_path {
                 let backup_path = PathBuf::from(backup_path_str);
 
-                if backup_path.exists() {
-                    match Self::restore_backup(&backup_path, &target) {
+                if backup_path.exists() || backup_path.is_symlink() {
+                    match std::fs::rename(&backup_path, &target) {
                         Ok(()) => {
                             backups_restored += 1;
                             println!(
@@ -1908,24 +1323,20 @@ impl Cli {
 
         let package_count = state.packages.len();
 
-        let mut new_state = State::new();
-        new_state.clear();
-
-        if let Err(e) = new_state.save(&state_path) {
-            eprintln!("{} Failed to clear state file: {}", "Warning:".yellow(), e);
+        if !errors.is_empty() {
+            anyhow::bail!(
+                "Undo encountered {} error(s). State retained for retry.",
+                errors.len()
+            );
         }
+        State::new()
+            .save(&state_path)
+            .context("Failed to clear state file")?;
 
         println!();
-        if errors.is_empty() {
-            println!("{}", "✓ Successfully undone last apply".green().bold());
-            println!("  {} symlinks removed", symlinks_removed);
-            println!("  {} backups restored", backups_restored);
-        } else {
-            println!("{}", "⚠ Undo completed with errors".yellow().bold());
-            println!("  {} symlinks removed", symlinks_removed);
-            println!("  {} backups restored", backups_restored);
-            println!("  {} errors occurred", errors.len());
-        }
+        println!("{}", "✓ Successfully undone last apply".green().bold());
+        println!("  {} symlinks removed", symlinks_removed);
+        println!("  {} backups restored", backups_restored);
 
         if package_count > 0 {
             println!(
@@ -2181,10 +1592,7 @@ impl Cli {
             }
 
             let apply_cli = Cli {
-                command: Commands::Apply {
-                    only: Vec::new(),
-                    skip: Vec::new(),
-                },
+                command: Commands::Apply(ApplyOptions::default()),
                 config: Some(config_path),
                 host: self.host.clone(),
                 yes: true,
@@ -2195,7 +1603,7 @@ impl Cli {
                 branch: self.branch.clone(),
             };
 
-            apply_cli.run_apply(&[], &[])?;
+            apply_cli.run_apply(&ApplyOptions::default())?;
         }
 
         println!();
@@ -2372,7 +1780,8 @@ impl Cli {
     /// Installed-but-undeclared packages: brew leaves, casks, and (when
     /// configured) zerobrew packages that don't appear in the config.
     fn unmanaged_packages(
-        config: &Config,
+        normalized: &config::Packages,
+        inventory: &mut PackageInventory,
     ) -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>)> {
         // Config entries may use tap-qualified names (sometap/foo); brew
         // reports short names, so compare on the final path segment.
@@ -2380,7 +1789,6 @@ impl Cli {
             name.rsplit('/').next().unwrap_or(name)
         }
 
-        let normalized = config.packages.normalized();
         let config_formulas: std::collections::HashSet<&str> = normalized
             .homebrew
             .iter()
@@ -2404,37 +1812,36 @@ impl Cli {
         // dependencies, which must not be uninstalled out from under the
         // configured packages that need them.
         let installed_formulas = homebrew.list_leaves()?;
-        let installed_casks = homebrew.list_installed_casks()?;
-
-        let extra_formulas: Vec<String> = installed_formulas
+        let extra_formulas = installed_formulas
             .into_iter()
             .filter(|p| !config_formulas.contains(p.as_str()))
             .collect();
-        let extra_casks: Vec<String> = installed_casks
-            .into_iter()
-            .filter(|p| !config_casks.contains(p.as_str()))
-            .collect();
 
-        // For zerobrew: only attempt list if there are zb packages configured, to avoid
-        // failing the whole command if zb is not installed when not in use.
-        let zerobrew = ZerobrewManager::new();
-        let extra_zb: Vec<String> = if !config_zb.is_empty() {
-            zerobrew
-                .list_installed()?
-                .into_iter()
-                .filter(|p| !config_zb.contains(short_name(p)))
-                .collect()
-        } else {
+        let mut extras =
+            |kind: PackageKind, declared: &HashSet<&str>| -> anyhow::Result<Vec<String>> {
+                let installed = inventory.get(kind)?.ok_or_else(|| kind.unavailable())?;
+                let mut extra: Vec<_> = installed
+                    .iter()
+                    .filter(|name| !declared.contains(short_name(name)))
+                    .cloned()
+                    .collect();
+                extra.sort();
+                Ok(extra)
+            };
+        let extra_casks = extras(PackageKind::Cask, &config_casks)?;
+        let extra_zb = if config_zb.is_empty() {
             Vec::new()
+        } else {
+            extras(PackageKind::Zerobrew, &config_zb)?
         };
-
         Ok((extra_formulas, extra_casks, extra_zb))
     }
 
     fn run_clean(&self) -> anyhow::Result<()> {
-        let (config, _host_name) = self.resolve_config_and_host()?;
-
-        let (extra_formulas, extra_casks, extra_zb) = Self::unmanaged_packages(&config)?;
+        let (mut config, _host_name) = self.resolve_config_and_host()?;
+        config.packages.normalize();
+        let (extra_formulas, extra_casks, extra_zb) =
+            Self::unmanaged_packages(&config.packages, &mut PackageInventory::default())?;
         let homebrew = HomebrewManager::new();
         let zerobrew = ZerobrewManager::new();
 

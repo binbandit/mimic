@@ -1,14 +1,14 @@
 use crate::config::{Config, Dotfile};
 use crate::error::LinkError;
-use crate::expand::expand_path;
+use crate::expand::{expand_path, expand_path_str};
 use crate::state::{DotfileState, State};
-use crate::template::{HostContext, render_file};
+use crate::template::{HostContext, TemplateRenderer};
 use anyhow::Context;
 use chrono::Local;
 use colored::Colorize;
 use dialoguer::Select;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 /// Strategy for resolving symlink conflicts
@@ -27,27 +27,8 @@ pub enum ApplyToAllChoice {
     Backup,
 }
 
-/// Recursively copy a directory and its contents
-fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(dst)
-        .with_context(|| format!("Failed to create directory: {}", dst.display()))?;
-    for entry in
-        fs::read_dir(src).with_context(|| format!("Failed to read directory: {}", src.display()))?
-    {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_all(&src_path, &dst_path)?;
-        } else {
-            fs::copy(&src_path, &dst_path)
-                .with_context(|| format!("Failed to copy: {}", src_path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-/// Create a backup of the target file or directory with timestamp suffix
+/// Move the entry itself. A link backup preserves its exact destination,
+/// including relative paths and broken links.
 fn backup_file(target: &Path) -> anyhow::Result<PathBuf> {
     let timestamp = Local::now().format("%Y%m%d_%H%M%S");
     let backup_name = format!(
@@ -58,21 +39,14 @@ fn backup_file(target: &Path) -> anyhow::Result<PathBuf> {
             .to_string_lossy(),
         timestamp
     );
-    let backup_path = target.with_file_name(backup_name);
-
-    if target.is_dir() && !target.is_symlink() {
-        // For real directories, rename is atomic on the same filesystem
-        fs::rename(target, &backup_path)
-            .with_context(|| format!("Failed to create backup at {}", backup_path.display()))?;
-    } else if target.is_symlink() && target.is_dir() {
-        // Symlink to a directory: recursively copy the contents the symlink points to
-        copy_dir_all(target, &backup_path)
-            .with_context(|| format!("Failed to create backup at {}", backup_path.display()))?;
-    } else {
-        fs::copy(target, &backup_path)
-            .with_context(|| format!("Failed to create backup at {}", backup_path.display()))?;
+    let mut backup_path = target.with_file_name(&backup_name);
+    let mut suffix = 0;
+    while backup_path.is_symlink() || backup_path.try_exists()? {
+        suffix += 1;
+        backup_path = target.with_file_name(format!("{backup_name}.{suffix}"));
     }
-
+    fs::rename(target, &backup_path)
+        .with_context(|| format!("Failed to create backup at {}", backup_path.display()))?;
     Ok(backup_path)
 }
 
@@ -213,8 +187,8 @@ enum PrepareResult {
     Ready(Option<String>),
     /// Conflict was resolved by skipping.
     Skipped,
-    /// Target already points to the correct source — no action needed.
-    AlreadyCorrect,
+    /// The correct link is already in place, possibly after a managed swap.
+    Linked,
 }
 
 /// Shared logic for resolving conflicts, creating backups, removing old targets,
@@ -223,45 +197,29 @@ fn prepare_target(
     target: &Path,
     link_source: &Path,
     apply_to_all: &mut Option<ApplyToAllChoice>,
+    previous: Option<&DotfileState>,
 ) -> anyhow::Result<PrepareResult> {
     let mut backup_path_str = None;
 
-    if target.exists() || target.is_symlink() {
-        // Idempotency: if target is already a symlink pointing to the correct source, skip
-        if target.is_symlink()
-            && let Ok(current_dest) = fs::read_link(target)
-        {
-            let canonical_current = fs::canonicalize(&current_dest)
-                .or_else(|_| {
-                    // Handle relative symlink targets
-                    if let Some(parent) = target.parent() {
-                        fs::canonicalize(parent.join(&current_dest))
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "cannot resolve",
-                        ))
-                    }
-                })
-                .ok();
-            let canonical_expected = fs::canonicalize(link_source).ok();
-
-            if canonical_current.is_some()
-                && canonical_expected.is_some()
-                && canonical_current == canonical_expected
-            {
-                // Already correct — ensure parent dirs exist and return Ready
-                if let Some(parent) = target.parent()
-                    && !parent.exists()
-                {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("Failed to create parent directory: {}", parent.display())
-                    })?;
-                }
-                return Ok(PrepareResult::AlreadyCorrect);
-            }
+    let status = LinkStatus::inspect(target, link_source)?;
+    if matches!(status, LinkStatus::Correct) {
+        return Ok(PrepareResult::Linked);
+    }
+    if !matches!(status, LinkStatus::Missing) {
+        if let Some(entry) = previous {
+            anyhow::ensure!(
+                entry.manages(target),
+                "{} changed since inspection. Review with mimic diff before using --replace.",
+                target.display()
+            );
+            // Swap our own link without displacing the original undo backup.
+            let parent = target.parent().context("Missing target directory")?;
+            let staging = tempfile::tempdir_in(parent)?;
+            let replacement = staging.path().join("link");
+            symlink(link_source, &replacement)?;
+            fs::rename(replacement, target)?;
+            return Ok(PrepareResult::Linked);
         }
-
         let resolution = resolve_conflict(target, link_source, apply_to_all)?;
 
         match effective_choice(&resolution) {
@@ -270,15 +228,7 @@ fn prepare_target(
                 remove_target(target)?;
             }
             EffectiveChoice::Backup => {
-                // Only back up if the target has readable content (not a dangling symlink)
-                if target.exists() {
-                    let backup_path = backup_file(target)?;
-                    backup_path_str = Some(backup_path.to_string_lossy().to_string());
-                }
-                // Directory backups use rename, so the target may already be gone
-                if target.exists() || target.is_symlink() {
-                    remove_target(target)?;
-                }
+                backup_path_str = Some(backup_file(target)?.to_string_lossy().into_owned());
             }
         }
     }
@@ -313,6 +263,139 @@ fn effective_choice(resolution: &ConflictResolution) -> EffectiveChoice {
     }
 }
 
+pub(crate) enum LinkStatus {
+    Missing,
+    NotSymlink,
+    Broken,
+    ExpectedMissing,
+    Wrong(PathBuf),
+    Correct,
+}
+
+/// Resolve relative destinations against the link's parent, even if a file
+/// with the same name exists in mimic's working directory.
+pub(crate) fn points_to(target: &Path, dest: &Path, expected: &Path) -> bool {
+    if dest.is_absolute() && dest == expected {
+        return true;
+    }
+    matches!((target.canonicalize(), expected.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+impl LinkStatus {
+    pub(crate) fn inspect(target: &Path, expected: &Path) -> std::io::Result<Self> {
+        let metadata = match target.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(e) => return Err(e),
+        };
+        if !metadata.is_symlink() {
+            return Ok(Self::NotSymlink);
+        }
+        let dest = fs::read_link(target)?;
+        if !target.try_exists()? {
+            return Ok(Self::Broken);
+        }
+        if points_to(target, &dest, expected) {
+            Ok(Self::Correct)
+        } else if !expected.try_exists()? {
+            Ok(Self::ExpectedMissing)
+        } else {
+            Ok(Self::Wrong(dest))
+        }
+    }
+}
+
+pub(crate) struct Link {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub rendered: Option<PathBuf>,
+}
+
+impl Link {
+    pub(crate) fn resolve(dotfile: &Dotfile) -> anyhow::Result<Self> {
+        let source = expand_path_str(&dotfile.source)?;
+        let target = expand_path_str(&dotfile.target)?;
+        let rendered = dotfile
+            .is_template()
+            .then(|| rendered_path_for(&source))
+            .transpose()?;
+        Ok(Self {
+            source,
+            target,
+            rendered,
+        })
+    }
+
+    pub(crate) fn destination(&self) -> &Path {
+        self.rendered.as_deref().unwrap_or(&self.source)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        content: Option<&str>,
+        apply_to_all: &mut Option<ApplyToAllChoice>,
+        previous: Option<&DotfileState>,
+    ) -> anyhow::Result<Option<DotfileState>> {
+        if !self.source.try_exists()? {
+            anyhow::bail!("Source file does not exist: {}", self.source.display());
+        }
+        if let Some(path) = &self.rendered {
+            let dir = path.parent().context("Missing rendered directory")?;
+            fs::create_dir_all(dir)?;
+            ensure_mode(dir, 0o700)?;
+            if let Some(content) = content {
+                crate::files::write_atomic(path, content.as_bytes())?;
+                println!("  {} Rendered: {}", "→".bright_black(), path.display());
+            }
+            ensure_mode(path, 0o600)?;
+        }
+
+        // Recheck immediately before resolving a conflict. The target may have
+        // changed while the user was reviewing the preview.
+        let dest = self.destination();
+        let backup_path = match prepare_target(&self.target, dest, apply_to_all, previous)? {
+            PrepareResult::Skipped => return Ok(None),
+            PrepareResult::Linked => None,
+            PrepareResult::Ready(backup) => {
+                if let Err(error) = symlink(dest, &self.target) {
+                    if let Some(previous) = &backup
+                        && !self.target.is_symlink()
+                        && !self.target.try_exists()?
+                    {
+                        fs::rename(previous, &self.target).with_context(|| {
+                            format!(
+                                "Could not restore backup {previous} after link failure: {error}"
+                            )
+                        })?;
+                    }
+                    return Err(error).with_context(|| LinkError::SymlinkFailed {
+                        from: dest.display().to_string(),
+                        to: self.target.display().to_string(),
+                        reason: "symlink system call failed".to_string(),
+                    });
+                }
+                backup
+            }
+        };
+        Ok(Some(DotfileState {
+            source: self.source.to_string_lossy().into_owned(),
+            target: self.target.to_string_lossy().into_owned(),
+            backup_path,
+            rendered_path: self
+                .rendered
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }))
+    }
+}
+
+fn ensure_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    if path.metadata()?.permissions().mode() & 0o7777 != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 pub fn create_symlink(source: &Path, target: &Path, state: &mut State) -> anyhow::Result<()> {
     create_symlink_with_resolution(source, target, state, &mut None)
 }
@@ -323,44 +406,14 @@ pub fn create_symlink_with_resolution(
     state: &mut State,
     apply_to_all: &mut Option<ApplyToAllChoice>,
 ) -> anyhow::Result<()> {
-    let expanded_source = expand_path(source)?;
-    let expanded_target = expand_path(target)?;
-
-    if !expanded_source.exists() {
-        return Err(anyhow::anyhow!(
-            "Source file does not exist: {}",
-            expanded_source.display()
-        ));
-    }
-
-    let backup_path_str = match prepare_target(&expanded_target, &expanded_source, apply_to_all)? {
-        PrepareResult::Skipped => return Ok(()),
-        PrepareResult::AlreadyCorrect => {
-            // Still record in state so status tracking works
-            state.add_dotfile(DotfileState {
-                source: expanded_source.to_string_lossy().to_string(),
-                target: expanded_target.to_string_lossy().to_string(),
-                backup_path: None,
-                rendered_path: None,
-            });
-            return Ok(());
-        }
-        PrepareResult::Ready(bp) => bp,
+    let link = Link {
+        source: expand_path(source)?,
+        target: expand_path(target)?,
+        rendered: None,
     };
-
-    symlink(&expanded_source, &expanded_target).with_context(|| LinkError::SymlinkFailed {
-        from: expanded_source.display().to_string(),
-        to: expanded_target.display().to_string(),
-        reason: "symlink system call failed".to_string(),
-    })?;
-
-    state.add_dotfile(DotfileState {
-        source: expanded_source.to_string_lossy().to_string(),
-        target: expanded_target.to_string_lossy().to_string(),
-        backup_path: backup_path_str,
-        rendered_path: None,
-    });
-
+    if let Some(entry) = link.apply(None, apply_to_all, None)? {
+        state.add_dotfile(entry);
+    }
     Ok(())
 }
 
@@ -371,81 +424,14 @@ pub fn apply_dotfile(
     state: &mut State,
     apply_to_all: &mut Option<ApplyToAllChoice>,
 ) -> anyhow::Result<()> {
-    if dotfile.is_template() {
-        apply_template_dotfile(dotfile, config, host_context, state, apply_to_all)
-    } else {
-        apply_regular_dotfile(dotfile, state, apply_to_all)
+    let link = Link::resolve(dotfile)?;
+    let content = link
+        .rendered
+        .as_ref()
+        .map(|_| TemplateRenderer::new(&config.variables, host_context).render_file(&link.source))
+        .transpose()?;
+    if let Some(entry) = link.apply(content.as_deref(), apply_to_all, None)? {
+        state.add_dotfile(entry);
     }
-}
-
-fn apply_regular_dotfile(
-    dotfile: &Dotfile,
-    state: &mut State,
-    apply_to_all: &mut Option<ApplyToAllChoice>,
-) -> anyhow::Result<()> {
-    let source = PathBuf::from(&dotfile.source);
-    let target = PathBuf::from(&dotfile.target);
-    create_symlink_with_resolution(&source, &target, state, apply_to_all)
-}
-
-fn apply_template_dotfile(
-    dotfile: &Dotfile,
-    config: &Config,
-    host_context: &HostContext,
-    state: &mut State,
-    apply_to_all: &mut Option<ApplyToAllChoice>,
-) -> anyhow::Result<()> {
-    let source = expand_path(&PathBuf::from(&dotfile.source))?;
-    let target = expand_path(&PathBuf::from(&dotfile.target))?;
-
-    let rendered = render_file(&source, &config.variables, host_context)?;
-
-    let rendered_dir = rendered_dir()?;
-
-    std::fs::create_dir_all(&rendered_dir)?;
-    // Rendered files can contain keychain secrets, so keep the directory and
-    // files readable only by the owner.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&rendered_dir, fs::Permissions::from_mode(0o700))?;
-    }
-
-    let temp_path = rendered_path_for(&source)?;
-
-    std::fs::write(&temp_path, rendered)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
-    }
-
-    println!("  {} Rendered: {}", "→".bright_black(), temp_path.display());
-
-    let backup_path_str = match prepare_target(&target, &temp_path, apply_to_all)? {
-        PrepareResult::Skipped => return Ok(()),
-        PrepareResult::AlreadyCorrect => {
-            state.add_dotfile(DotfileState {
-                source: source.to_string_lossy().to_string(),
-                target: target.to_string_lossy().to_string(),
-                backup_path: None,
-                rendered_path: Some(temp_path.to_string_lossy().to_string()),
-            });
-            return Ok(());
-        }
-        PrepareResult::Ready(bp) => bp,
-    };
-
-    symlink(&temp_path, &target).with_context(|| LinkError::SymlinkFailed {
-        from: temp_path.display().to_string(),
-        to: target.display().to_string(),
-        reason: "symlink system call failed".to_string(),
-    })?;
-
-    state.add_dotfile(DotfileState {
-        source: source.to_string_lossy().to_string(),
-        target: target.to_string_lossy().to_string(),
-        backup_path: backup_path_str,
-        rendered_path: Some(temp_path.to_string_lossy().to_string()),
-    });
-
     Ok(())
 }

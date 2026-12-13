@@ -213,11 +213,27 @@ mod secrets_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn test_get_all_secrets_returns_empty_on_error() {
-        let secrets = get_all_secrets();
-        assert!(
-            secrets.is_empty() || secrets.len() > 0,
-            "get_all_secrets should return a valid HashMap"
-        );
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("mimic.toml");
+        let template = home.path().join("empty.hbs");
+        std::fs::write(&config, "").unwrap();
+        std::fs::write(
+            &template,
+            "{{#each secrets}}unexpected{{else}}empty{{/each}}",
+        )
+        .unwrap();
+
+        // No security executable is available in the isolated child.
+        assert_cmd::cargo_bin_cmd!("mimic")
+            .env("PATH", home.path())
+            .env("HOME", home.path())
+            .arg("render")
+            .arg(template)
+            .arg("--config")
+            .arg(config)
+            .assert()
+            .success()
+            .stdout("empty\n");
     }
 
     #[cfg(target_os = "macos")]

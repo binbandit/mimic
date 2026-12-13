@@ -1,12 +1,13 @@
-use crate::config::{Config, Dotfile};
-use crate::expand::expand_path_str;
-use crate::installer::HomebrewManager;
-use crate::linker::rendered_path_for;
-use crate::template::HostContext;
-use crate::zerobrew::ZerobrewManager;
+use crate::config::{Config, Dotfile, Packages, should_apply_for_roles};
+use crate::installer::{HomebrewManager, PackageKind};
+use crate::linker::{ApplyToAllChoice, Link, LinkStatus};
+use crate::state::DotfileState;
+use crate::template::{HostContext, TemplateRenderer};
+use anyhow::Result;
 use colored::Colorize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
@@ -35,304 +36,290 @@ pub enum ResourceType {
     Package,
 }
 
+impl std::fmt::Display for ResourceType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dotfile => "dotfile",
+            Self::Package => "package",
+        })
+    }
+}
+
 impl Change {
     pub fn format(&self) -> String {
         match self {
-            Change::Add {
+            Self::Add {
                 resource_type,
                 description,
-            } => {
-                let symbol = "+".green().bold();
-                let type_label = match resource_type {
-                    ResourceType::Dotfile => "dotfile",
-                    ResourceType::Package => "package",
-                };
-                format!("{} {} {}", symbol, type_label, description.white())
-            }
-            Change::Modify {
+            } => format!(
+                "{} {resource_type} {}",
+                "+".green().bold(),
+                description.white()
+            ),
+            Self::Modify {
                 resource_type,
                 description,
                 reason,
-            } => {
-                let symbol = "~".yellow().bold();
-                let type_label = match resource_type {
-                    ResourceType::Dotfile => "dotfile",
-                    ResourceType::Package => "package",
-                };
-                format!(
-                    "{} {} {} ({})",
-                    symbol,
-                    type_label,
-                    description.white(),
-                    reason.yellow()
-                )
-            }
-            Change::Remove {
+            } => format!(
+                "{} {resource_type} {} ({})",
+                "~".yellow().bold(),
+                description.white(),
+                reason.yellow()
+            ),
+            Self::Remove {
                 resource_type,
                 description,
                 reason,
-            } => {
-                let symbol = "-".red().bold();
-                let type_label = match resource_type {
-                    ResourceType::Dotfile => "dotfile",
-                    ResourceType::Package => "package",
-                };
-                format!(
-                    "{} {} {} ({})",
-                    symbol,
-                    type_label,
-                    description.white(),
-                    reason.red()
-                )
-            }
-            Change::AlreadyCorrect { description } => {
-                let symbol = "✓".bright_black();
-                format!("{} {}", symbol, description.bright_black())
+            } => format!(
+                "{} {resource_type} {} ({})",
+                "-".red().bold(),
+                description.white(),
+                reason.red()
+            ),
+            Self::AlreadyCorrect { description } => {
+                format!("{} {}", "✓".bright_black(), description.bright_black())
             }
         }
     }
 }
 
-pub struct DiffEngine {
-    homebrew: HomebrewManager,
-    zerobrew: ZerobrewManager,
+pub(crate) struct DotfileCheck {
+    pub link: Link,
+    status: DotfileStatus,
 }
+
+enum DotfileStatus {
+    Add,
+    Modify(String),
+    Current,
+    Permissions,
+    Drift(String),
+    RenderFailed(anyhow::Error),
+}
+
+impl DotfileCheck {
+    pub(crate) fn inspect(dotfile: &Dotfile, renderer: Option<&TemplateRenderer>) -> Result<Self> {
+        let link = Link::resolve(dotfile)?;
+        let status = DotfileStatus::inspect(&link, renderer)?;
+        Ok(Self { link, status })
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        matches!(self.status, DotfileStatus::Current)
+    }
+
+    pub(crate) fn change(&self) -> Change {
+        let target = self.link.target.display();
+        let reason = match &self.status {
+            DotfileStatus::Add => {
+                return Change::Add {
+                    resource_type: ResourceType::Dotfile,
+                    description: format!("{target} → {}", self.link.source.display()),
+                };
+            }
+            DotfileStatus::Current => {
+                return Change::AlreadyCorrect {
+                    description: target.to_string(),
+                };
+            }
+            DotfileStatus::Modify(reason) => reason.clone(),
+            DotfileStatus::Permissions => "rendered file or directory permissions changed".into(),
+            DotfileStatus::Drift(_) => {
+                "rendered content drifted (live file edited or template/variables changed)".into()
+            }
+            DotfileStatus::RenderFailed(error) => format!("template render failed: {error}"),
+        };
+        Change::Modify {
+            resource_type: ResourceType::Dotfile,
+            description: target.to_string(),
+            reason,
+        }
+    }
+
+    pub(crate) fn apply(
+        &self,
+        renderer: &TemplateRenderer,
+        choice: &mut Option<ApplyToAllChoice>,
+        previous: Option<&DotfileState>,
+    ) -> Result<Option<DotfileState>> {
+        let fresh;
+        let content = match &self.status {
+            DotfileStatus::Drift(replacement) => Some(replacement.as_str()),
+            DotfileStatus::RenderFailed(error) => anyhow::bail!("{error}"),
+            DotfileStatus::Add | DotfileStatus::Modify(_) if self.link.rendered.is_some() => {
+                fresh = renderer.render_file(&self.link.source)?;
+                Some(fresh.as_str())
+            }
+            _ => None,
+        };
+        self.link.apply(content, choice, previous)
+    }
+}
+
+impl DotfileStatus {
+    fn inspect(link: &Link, renderer: Option<&TemplateRenderer>) -> Result<Self> {
+        if !link.source.try_exists()? {
+            return Ok(Self::Modify(format!(
+                "source missing: {}",
+                link.source.display()
+            )));
+        }
+        let expected = link.destination();
+        Ok(match LinkStatus::inspect(&link.target, expected)? {
+            LinkStatus::Missing => Self::Add,
+            LinkStatus::NotSymlink => Self::Modify("exists but is not a symlink".into()),
+            LinkStatus::Broken => Self::Modify("broken symlink (points to a missing file)".into()),
+            LinkStatus::ExpectedMissing => {
+                Self::Modify(format!("expected source missing: {}", expected.display()))
+            }
+            LinkStatus::Wrong(dest) => {
+                Self::Modify(format!("points to wrong target: {}", dest.display()))
+            }
+            LinkStatus::Correct => {
+                let (Some(renderer), Some(path)) = (renderer, &link.rendered) else {
+                    return Ok(Self::Current);
+                };
+                match renderer.render_file(&link.source) {
+                    Err(error) => Self::RenderFailed(error),
+                    Ok(fresh) if fs::read(path)? != fresh.as_bytes() => Self::Drift(fresh),
+                    Ok(_) if path.symlink_metadata()?.is_symlink() => {
+                        Self::Modify("rendered output is a symlink".into())
+                    }
+                    Ok(_)
+                        if path.metadata()?.permissions().mode() & 0o7777 != 0o600
+                            || path.parent().unwrap().metadata()?.permissions().mode() & 0o7777
+                                != 0o700 =>
+                    {
+                        Self::Permissions
+                    }
+                    Ok(_) => Self::Current,
+                }
+            }
+        })
+    }
+}
+
+pub(crate) struct PackageCheck<'a> {
+    pub kind: PackageKind,
+    pub name: &'a str,
+    pub installed: bool,
+}
+
+impl PackageCheck<'_> {
+    pub(crate) fn change(&self) -> Change {
+        if self.installed {
+            Change::AlreadyCorrect {
+                description: format!("{}: {}", self.kind.label(), self.name),
+            }
+        } else {
+            let kind = match self.kind {
+                PackageKind::Formula => "formula",
+                PackageKind::Cask => "cask",
+                PackageKind::Zerobrew => "zb",
+            };
+            Change::Add {
+                resource_type: ResourceType::Package,
+                description: format!("{} ({kind})", self.name),
+            }
+        }
+    }
+}
+
+/// A single command may compare both declared and undeclared packages.
+/// A missing executable means no matches for diff, but is an error for clean.
+#[derive(Default)]
+pub(crate) struct PackageInventory {
+    lists: HashMap<PackageKind, Option<HashSet<String>>>,
+}
+
+impl PackageInventory {
+    pub(crate) fn get(&mut self, kind: PackageKind) -> Result<Option<&HashSet<String>>> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.lists.entry(kind) {
+            slot.insert(kind.try_list()?.map(|names| names.into_iter().collect()));
+        }
+        Ok(self.lists[&kind].as_ref())
+    }
+
+    pub(crate) fn check<'a>(
+        &mut self,
+        packages: &'a Packages,
+        roles: Option<&[String]>,
+    ) -> Result<Vec<PackageCheck<'a>>> {
+        let brew = packages.homebrew.iter().map(|p| {
+            let kind = if p.pkg_type == "cask" {
+                PackageKind::Cask
+            } else {
+                PackageKind::Formula
+            };
+            (kind, p)
+        });
+        let zb = packages.zerobrew.iter().map(|p| (PackageKind::Zerobrew, p));
+        let mut seen = HashSet::new();
+        let mut checks = Vec::new();
+        for (kind, package) in brew.chain(zb) {
+            if roles.is_some_and(|roles| {
+                !should_apply_for_roles(&package.only_roles, &package.skip_roles, roles)
+            }) {
+                continue;
+            }
+            let name = package.name.as_str();
+            if seen.insert((kind, name)) {
+                let installed = self
+                    .get(kind)?
+                    .is_some_and(|packages| packages.contains(name));
+                checks.push(PackageCheck {
+                    kind,
+                    name,
+                    installed,
+                });
+            }
+        }
+        Ok(checks)
+    }
+}
+
+#[derive(Default)]
+pub struct DiffEngine;
 
 impl DiffEngine {
     pub fn new() -> Self {
-        Self {
-            homebrew: HomebrewManager::new(),
-            zerobrew: ZerobrewManager::new(),
-        }
+        Self
     }
 
-    pub fn with_homebrew(homebrew: HomebrewManager) -> Self {
-        Self {
-            homebrew,
-            zerobrew: ZerobrewManager::new(),
-        }
+    /// Kept for callers of the original constructor. The manager is stateless
+    /// and installed lists live only for the duration of a single diff.
+    pub fn with_homebrew(_: HomebrewManager) -> Self {
+        Self
     }
 
-    pub fn diff(&self, config: &Config) -> anyhow::Result<Vec<Change>> {
+    pub fn diff(&self, config: &Config) -> Result<Vec<Change>> {
         let mut changes = self.diff_dotfiles(config, None)?;
         changes.extend(self.diff_packages(config)?);
         Ok(changes)
     }
 
-    /// Diff only the dotfiles section. When `host` is provided, template
-    /// dotfiles whose symlink is correct are additionally checked for content
-    /// drift: the template is re-rendered and compared against the live
-    /// rendered file, catching hand-edits and template/variable changes.
+    /// Supplying a host also checks template content for drift.
     pub fn diff_dotfiles(
         &self,
         config: &Config,
         host: Option<&HostContext>,
-    ) -> anyhow::Result<Vec<Change>> {
-        let mut changes = Vec::new();
-        for dotfile in &config.dotfiles {
-            let mut change = self.diff_dotfile(dotfile)?;
-            if let (Change::AlreadyCorrect { description }, Some(host_ctx)) = (&change, host)
-                && dotfile.is_template()
-                && let Some(reason) = self.template_drift_reason(dotfile, config, host_ctx)
-            {
-                change = Change::Modify {
-                    resource_type: ResourceType::Dotfile,
-                    description: description.clone(),
-                    reason,
-                };
-            }
-            changes.push(change);
-        }
-        Ok(changes)
-    }
-
-    /// Diff only the packages section (homebrew + zerobrew).
-    ///
-    /// Installed-package lists are fetched once per manager instead of once
-    /// per package — `brew list` costs a subprocess each time, so this is the
-    /// difference between 2 and N spawns. A missing manager binary means
-    /// nothing is installed.
-    pub fn diff_packages(&self, config: &Config) -> anyhow::Result<Vec<Change>> {
-        let mut changes = Vec::new();
-        let normalized_packages = config.packages.normalized();
-
-        let (want_formulae, want_casks) = normalized_packages
-            .homebrew
+    ) -> Result<Vec<Change>> {
+        let renderer = host.map(|host| TemplateRenderer::new(&config.variables, host));
+        config
+            .dotfiles
             .iter()
-            .fold((false, false), |(f, c), p| {
-                (f || p.pkg_type != "cask", c || p.pkg_type == "cask")
-            });
-        let installed_formulae: Vec<String> = if want_formulae {
-            self.homebrew
-                .try_list_installed_formulae()?
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let installed_casks: Vec<String> = if want_casks {
-            self.homebrew
-                .try_list_installed_casks()?
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        for package in &normalized_packages.homebrew {
-            let (installed, type_label) = if package.pkg_type == "cask" {
-                (&installed_casks, "cask")
-            } else {
-                (&installed_formulae, "formula")
-            };
-
-            changes.push(if installed.iter().any(|p| p == &package.name) {
-                Change::AlreadyCorrect {
-                    description: format!("brew {}: {}", type_label, package.name),
-                }
-            } else {
-                Change::Add {
-                    resource_type: ResourceType::Package,
-                    description: format!("{} ({})", package.name, type_label),
-                }
-            });
-        }
-
-        if !normalized_packages.zerobrew.is_empty() {
-            let installed_zb = self.zerobrew.try_list_installed()?.unwrap_or_default();
-            for package in &normalized_packages.zerobrew {
-                changes.push(if installed_zb.iter().any(|p| p == &package.name) {
-                    Change::AlreadyCorrect {
-                        description: format!("zb: {}", package.name),
-                    }
-                } else {
-                    Change::Add {
-                        resource_type: ResourceType::Package,
-                        description: format!("{} (zb)", package.name),
-                    }
-                });
-            }
-        }
-
-        Ok(changes)
+            .map(|d| Ok(DotfileCheck::inspect(d, renderer.as_ref())?.change()))
+            .collect()
     }
 
-    /// Compare the live rendered file against a fresh render of the template.
-    /// Returns a human-readable drift reason, or None when in sync.
-    fn template_drift_reason(
-        &self,
-        dotfile: &Dotfile,
-        config: &Config,
-        host: &HostContext,
-    ) -> Option<String> {
-        let source = expand_path(&dotfile.source).ok()?;
-        let rendered_path = rendered_path_for(&source).ok()?;
-        let live = fs::read_to_string(&rendered_path).ok()?;
-
-        let fresh = match crate::template::render_file(&source, &config.variables, host) {
-            Ok(fresh) => fresh,
-            Err(e) => return Some(format!("template render failed: {}", e)),
-        };
-
-        if live == fresh {
-            return None;
-        }
-
-        Some(
-            "rendered content drifted (live file edited or template/variables changed)".to_string(),
-        )
+    pub fn diff_packages(&self, config: &Config) -> Result<Vec<Change>> {
+        let packages = config.packages.normalized();
+        Ok(PackageInventory::default()
+            .check(&packages, None)?
+            .iter()
+            .map(PackageCheck::change)
+            .collect())
     }
-
-    fn diff_dotfile(&self, dotfile: &Dotfile) -> anyhow::Result<Change> {
-        let expanded_source = expand_path(&dotfile.source)?;
-        let expanded_target = expand_path(&dotfile.target)?;
-
-        if !expanded_source.exists() {
-            return Ok(Change::Modify {
-                resource_type: ResourceType::Dotfile,
-                description: format!("{}", expanded_target.display()),
-                reason: format!("source missing: {}", expanded_source.display()),
-            });
-        }
-
-        if !expanded_target.exists() {
-            // exists() follows symlinks, so a dangling link lands here too —
-            // that's drift (the linked file vanished), not a fresh install.
-            if expanded_target.is_symlink() {
-                return Ok(Change::Modify {
-                    resource_type: ResourceType::Dotfile,
-                    description: format!("{}", expanded_target.display()),
-                    reason: "broken symlink (points to a missing file)".to_string(),
-                });
-            }
-            return Ok(Change::Add {
-                resource_type: ResourceType::Dotfile,
-                description: format!(
-                    "{} → {}",
-                    expanded_target.display(),
-                    expanded_source.display()
-                ),
-            });
-        }
-
-        let target_metadata = fs::symlink_metadata(&expanded_target)?;
-
-        if !target_metadata.is_symlink() {
-            return Ok(Change::Modify {
-                resource_type: ResourceType::Dotfile,
-                description: format!("{}", expanded_target.display()),
-                reason: "exists but is not a symlink".to_string(),
-            });
-        }
-
-        let current_link_target = fs::read_link(&expanded_target)?;
-
-        // For template dotfiles, the symlink should point to the rendered file
-        // in ~/.mimic/rendered/, not the original source template.
-        let expected_path = if dotfile.is_template() {
-            rendered_path_for(&expanded_source)?
-        } else {
-            expanded_source.clone()
-        };
-
-        let canonical_expected = match fs::canonicalize(&expected_path) {
-            Ok(path) => path,
-            Err(_) => {
-                return Ok(Change::Modify {
-                    resource_type: ResourceType::Dotfile,
-                    description: format!("{}", expanded_target.display()),
-                    reason: format!("expected source missing: {}", expected_path.display()),
-                });
-            }
-        };
-        let canonical_current = if current_link_target.is_absolute() {
-            fs::canonicalize(&current_link_target).unwrap_or(current_link_target.clone())
-        } else {
-            let link_parent = expanded_target.parent().unwrap_or(Path::new("."));
-            let absolute_target = link_parent.join(&current_link_target);
-            fs::canonicalize(&absolute_target).unwrap_or(current_link_target.clone())
-        };
-
-        if canonical_expected == canonical_current {
-            Ok(Change::AlreadyCorrect {
-                description: format!("{}", expanded_target.display()),
-            })
-        } else {
-            Ok(Change::Modify {
-                resource_type: ResourceType::Dotfile,
-                description: format!("{}", expanded_target.display()),
-                reason: format!("points to wrong target: {}", current_link_target.display()),
-            })
-        }
-    }
-}
-
-impl Default for DiffEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn expand_path(path: &str) -> anyhow::Result<std::path::PathBuf> {
-    expand_path_str(path)
 }
 
 #[cfg(test)]
@@ -376,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_expand_path_with_tilde() {
-        let result = expand_path("~/test");
+        let result = crate::expand::expand_path_str("~/test");
         assert!(result.is_ok());
         let expanded = result.unwrap();
         assert!(!expanded.to_string_lossy().contains("~"));
@@ -407,8 +394,7 @@ mod tests {
             skip_roles: None,
         };
 
-        let engine = DiffEngine::new();
-        let change = engine.diff_dotfile(&dotfile).unwrap();
+        let change = DotfileCheck::inspect(&dotfile, None).unwrap().change();
 
         match change {
             Change::Modify { reason, .. } => {

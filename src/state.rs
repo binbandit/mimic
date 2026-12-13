@@ -1,17 +1,25 @@
 use crate::hooks::Hook;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DotfileState {
     pub source: String,
     pub target: String,
     pub backup_path: Option<String>,
     #[serde(default)]
     pub rendered_path: Option<String>,
+}
+
+impl DotfileState {
+    pub(crate) fn manages(&self, target: &Path) -> bool {
+        let recorded = self.rendered_path.as_ref().unwrap_or(&self.source);
+        fs::read_link(target)
+            .is_ok_and(|dest| crate::linker::points_to(target, &dest, Path::new(recorded)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,8 +35,11 @@ pub struct State {
     pub applied_at: DateTime<Utc>,
     pub dotfiles: Vec<DotfileState>,
     pub packages: Vec<PackageState>,
-    #[serde(default)]
+    // Older state files stored entire hook definitions, including shell commands.
+    #[serde(default, skip_serializing)]
     pub hooks: Vec<Hook>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hook_runs: BTreeMap<String, String>,
 }
 
 impl State {
@@ -41,6 +52,7 @@ impl State {
             dotfiles: Vec::new(),
             packages: Vec::new(),
             hooks: Vec::new(),
+            hook_runs: BTreeMap::new(),
         }
     }
 
@@ -48,11 +60,10 @@ impl State {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
         let path = path.as_ref();
 
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-
-        let content = fs::read_to_string(path)?;
+        let content = match fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
+            result => result?,
+        };
         let state: State = toml::from_str(&content)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
@@ -61,50 +72,49 @@ impl State {
 
     /// Save state to file using atomic write pattern
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), std::io::Error> {
-        let path = path.as_ref();
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let content = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        let temp_path = path.with_extension("tmp");
-
-        let mut temp_file = fs::File::create(&temp_path)?;
-        temp_file.write_all(content.as_bytes())?;
-        temp_file.sync_all()?;
-        drop(temp_file);
-
-        fs::rename(&temp_path, path)?;
-
-        Ok(())
+        crate::files::write_atomic(path.as_ref(), content.as_bytes())
     }
 
-    /// Add or update a dotfile in the state.
-    /// If a dotfile with the same target already exists, it is updated.
-    /// A `None` backup_path/rendered_path on the incoming entry means "nothing
-    /// new was recorded this apply", so the existing values are preserved —
-    /// otherwise an idempotent re-apply would wipe the backup pointer and
-    /// `undo` could no longer restore the user's original file.
-    pub fn add_dotfile(&mut self, mut dotfile: DotfileState) {
-        if let Some(existing) = self
+    pub fn add_dotfile(&mut self, dotfile: DotfileState) {
+        let position = self
             .dotfiles
-            .iter_mut()
-            .find(|d| d.target == dotfile.target)
-        {
+            .iter()
+            .position(|d| d.target == dotfile.target);
+        self.record_dotfile(position, dotfile);
+    }
+
+    pub(crate) fn track_dotfiles(&mut self) -> TrackedDotfiles<'_> {
+        let positions = self
+            .dotfiles
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.target.clone(), i))
+            .collect();
+        TrackedDotfiles {
+            state: self,
+            changed: false,
+            positions,
+        }
+    }
+
+    fn record_dotfile(&mut self, position: Option<usize>, mut dotfile: DotfileState) -> bool {
+        if let Some(i) = position {
+            // Reapplying a correct link must preserve the original backup for undo.
+            let existing = &mut self.dotfiles[i];
             if dotfile.backup_path.is_none() {
-                dotfile.backup_path = existing.backup_path.take();
+                dotfile.backup_path.clone_from(&existing.backup_path);
             }
-            if dotfile.rendered_path.is_none() {
-                dotfile.rendered_path = existing.rendered_path.take();
+            if *existing == dotfile {
+                return false;
             }
             *existing = dotfile;
         } else {
             self.dotfiles.push(dotfile);
         }
         self.applied_at = Utc::now();
+        true
     }
 
     /// Add or update a package in the state.
@@ -131,7 +141,72 @@ impl State {
         self.dotfiles.clear();
         self.packages.clear();
         self.hooks.clear();
+        self.hook_runs.clear();
         self.applied_at = Utc::now();
+    }
+}
+
+/// Index the ordered state once per apply. A package name is the state key.
+pub(crate) struct TrackedPackages<'a> {
+    state: &'a mut State,
+    positions: HashMap<String, usize>,
+    pub changed: bool,
+}
+
+impl<'a> TrackedPackages<'a> {
+    pub(crate) fn new(state: &'a mut State) -> Self {
+        let positions = state
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(i, package)| (package.name.clone(), i))
+            .collect();
+        Self {
+            state,
+            positions,
+            changed: false,
+        }
+    }
+
+    pub(crate) fn record(&mut self, manager: &str, name: &str) {
+        if let Some(&index) = self.positions.get(name) {
+            let existing = &mut self.state.packages[index];
+            if existing.manager == manager {
+                return;
+            }
+            existing.manager = manager.into();
+        } else {
+            self.positions
+                .insert(name.into(), self.state.packages.len());
+            self.state.packages.push(PackageState {
+                name: name.into(),
+                manager: manager.into(),
+            });
+        }
+        self.changed = true;
+        self.state.applied_at = Utc::now();
+    }
+}
+
+pub(crate) struct TrackedDotfiles<'a> {
+    pub changed: bool,
+    state: &'a mut State,
+    positions: HashMap<String, usize>,
+}
+
+impl TrackedDotfiles<'_> {
+    pub fn get(&self, target: &Path) -> Option<&DotfileState> {
+        let index = self.positions.get(target.to_str()?)?;
+        self.state.dotfiles.get(*index)
+    }
+
+    pub fn record(&mut self, entry: DotfileState) {
+        let position = self.positions.get(&entry.target).copied();
+        if position.is_none() {
+            self.positions
+                .insert(entry.target.clone(), self.state.dotfiles.len());
+        }
+        self.changed |= self.state.record_dotfile(position, entry);
     }
 }
 
